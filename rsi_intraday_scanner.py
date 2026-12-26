@@ -32,6 +32,9 @@ REQUIRE_TURN_BACK = True # Current RSI must be turning away from Pivot 2
 MA_FAST = 5
 MA_SLOW = 9
 
+# Historical backtest look-ahead window (bars after a past Pivot 2)
+FORWARD_BARS = 10
+
 # Max age filter: 2 calendar days for intraday setups (change to 10.0 if desired)
 MAX_DAYS_AFTER_P2 = 2.0
 
@@ -95,6 +98,48 @@ def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) 
         return f"NO (below {MA_FAST} & {MA_SLOW})"
 
 
+def calc_historical_win_rate(df: pd.DataFrame, direction: str) -> str:
+    """Backtests past RSI divergences in the downloaded DataFrame and returns win % + sample size."""
+    price_col = "High" if direction == "bear" else "Low"
+    mode = "high" if direction == "bear" else "low"
+    pivots = find_pivots(df[price_col], PIVOT_LEFT, PIVOT_RIGHT, mode=mode)
+
+    wins = 0
+    total = 0
+    max_p2_idx = len(df) - 1 - FORWARD_BARS
+
+    for idx in range(1, len(pivots)):
+        p1, p2 = pivots[idx - 1], pivots[idx]
+        if p2 > max_p2_idx:
+            break
+        if p2 - p1 > LOOKBACK_BARS:
+            continue
+
+        price1, price2 = float(df.loc[p1, price_col]), float(df.loc[p2, price_col])
+        rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
+
+        if direction == "bear":
+            valid = (price2 > price1) and ((rsi1 - rsi2) >= MIN_RSI_GAP) and (rsi1 >= OVERBOUGHT_RSI)
+        else:
+            valid = (price2 < price1) and ((rsi2 - rsi1) >= MIN_RSI_GAP) and (rsi1 <= OVERSOLD_RSI)
+
+        if valid:
+            entry_close = float(df.loc[p2, "Close"])
+            future_closes = df.loc[p2 + 1 : p2 + FORWARD_BARS, "Close"]
+            if direction == "bear":
+                won = future_closes.min() < entry_close
+            else:
+                won = future_closes.max() > entry_close
+            total += 1
+            if won:
+                wins += 1
+
+    if total == 0:
+        return "N/A (0/0)"
+    pct = (wins / total) * 100.0
+    return f"{pct:.0f}% ({wins}/{total})"
+
+
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
@@ -137,6 +182,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
+                    "hist_win_rate": calc_historical_win_rate(df, "bear"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -175,6 +221,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
+                    "hist_win_rate": calc_historical_win_rate(df, "bull"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -277,9 +324,10 @@ def main() -> None:
             seen.add(sig_id)
 
     cols = [
-        "ticker", "timeframe", "signal", "mtf_confluence", "ma_confirm", "pct_from_p2",
-        "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time", "pivot_2_price",
-        "pivot_2_rsi", "current_price", "current_rsi", "ma5", "ma9", "days_ago",
+        "ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate",
+        "ma_confirm", "pct_from_p2", "pivot_1_time", "pivot_1_price",
+        "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
+        "current_price", "current_rsi", "ma5", "ma9", "days_ago",
         "scanned_at", "is_new",
     ]
     if all_signals:
@@ -290,7 +338,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} INTRADAY (5M/15M/30M) divergence(s) within {MAX_DAYS_AFTER_P2} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -303,7 +351,7 @@ def main() -> None:
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"WinRate: {s['hist_win_rate']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
             )
