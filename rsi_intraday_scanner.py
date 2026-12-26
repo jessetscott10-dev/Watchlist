@@ -487,7 +487,7 @@ def main() -> None:
     ]
     if all_signals:
         df_out = pd.DataFrame(all_signals).sort_values(
-            by=["confluence_count", "days_ago"], ascending=[False, True]
+            by=["days_ago", "confluence_count"], ascending=[True, False]
         )[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
         print(f"Found {len(all_signals)} INTRADAY (15M/30M/45M) divergence(s) within {MAX_DAYS_AFTER_P2} days ({len(new_signals)} new):\n")
@@ -501,7 +501,7 @@ def main() -> None:
         print(f"No intraday (15M/30M/45M) RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within {MAX_DAYS_AFTER_P2} days.")
 
     if new_signals:
-        new_signals.sort(key=lambda x: (-x["confluence_count"], x["days_ago"]))
+        new_signals.sort(key=lambda x: (x["days_ago"], -x["confluence_count"]))
         lines = [f"INTRADAY (15M/30M/45M) RSI Divergence Setups ({now_utc})\n"]
         for s in new_signals:
             lines.append(
