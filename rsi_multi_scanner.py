@@ -37,11 +37,13 @@ MA_SLOW = 9
 
 # Max age filters
 MAX_DAYS_AFTER_P2 = 10.0   # For 30M, 1H, 2H, 4H, 1D
-MAX_WEEKS_AFTER_P2 = 10.0   # For 1W (4 weeks = 70 calendar days)
+MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
+
+_options_cache: dict[str, str] = {}
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -148,6 +150,76 @@ def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) ->
     return f"NEUTRAL (RVOL {rvol:.1f}x)"
 
 
+def get_options_projection(ticker: str, current_price: float, direction: str) -> str:
+    """Pulls nearest-expiry major call/put strikes, ATM expected move, IV, and flow alignment."""
+    cache_key = f"{ticker}_{direction}"
+    if cache_key in _options_cache:
+        return _options_cache[cache_key]
+
+    try:
+        tk = yf.Ticker(ticker)
+        expiries = tk.options
+        if not expiries:
+            _options_cache[cache_key] = "N/A (No Options)"
+            return _options_cache[cache_key]
+
+        chain = tk.option_chain(expiries[0])
+        calls = chain.calls.copy()
+        puts = chain.puts.copy()
+        if calls.empty or puts.empty:
+            _options_cache[cache_key] = "N/A"
+            return _options_cache[cache_key]
+
+        calls["volume"] = calls["volume"].fillna(0)
+        puts["volume"] = puts["volume"].fillna(0)
+
+        call_vol = calls["volume"].sum()
+        put_vol = puts["volume"].sum()
+        pc_vol = (put_vol / call_vol) if call_vol > 0 else 0.0
+
+        c_col = "volume" if call_vol > 0 else "openInterest"
+        p_col = "volume" if put_vol > 0 else "openInterest"
+        top_call_strike = float(calls.sort_values(c_col, ascending=False).iloc[0]["strike"])
+        top_put_strike = float(puts.sort_values(p_col, ascending=False).iloc[0]["strike"])
+
+        atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]]
+        atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]]
+
+        call_iv = float(atm_call["impliedVolatility"].values[0]) * 100.0
+        put_iv = float(atm_put["impliedVolatility"].values[0]) * 100.0
+        atm_iv = (call_iv + put_iv) / 2.0
+
+        call_mid = float((atm_call["bid"].values[0] + atm_call["ask"].values[0]) / 2.0) or float(atm_call["lastPrice"].values[0])
+        put_mid = float((atm_put["bid"].values[0] + atm_put["ask"].values[0]) / 2.0) or float(atm_put["lastPrice"].values[0])
+        exp_move = call_mid + put_mid
+        exp_pct = (exp_move / current_price) * 100.0 if current_price > 0 else 0.0
+
+        if direction == "bear":
+            if pc_vol >= 1.2:
+                align = "ALIGNED (Bear Flow)"
+            elif 0 < pc_vol <= 0.8:
+                align = "AGAINST (Call Flow)"
+            else:
+                align = "MIXED"
+        else:
+            if 0 < pc_vol <= 0.8:
+                align = "ALIGNED (Bull Flow)"
+            elif pc_vol >= 1.2:
+                align = "AGAINST (Put Flow)"
+            else:
+                align = "MIXED"
+
+        summary = (
+            f"{align} | IV {atm_iv:.1f}% | Exp ±${exp_move:.2f} (±{exp_pct:.1f}%) | "
+            f"P/C Vol {pc_vol:.2f} | C:${top_call_strike:.0f} / P:${top_put_strike:.0f}"
+        )
+        _options_cache[cache_key] = summary
+        return summary
+    except Exception:
+        _options_cache[cache_key] = "N/A"
+        return _options_cache[cache_key]
+
+
 def format_age_label(days_ago: float, timeframe: str) -> str:
     """Shows weeks ago for 1W and days ago for all other timeframes."""
     if timeframe == "1W":
@@ -200,6 +272,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "signal": "BEARISH (SHORT)",
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bear"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
+                    "options_flow": get_options_projection(ticker, current_price, "bear"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -241,6 +314,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "signal": "BULLISH (LONG)",
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bull"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
+                    "options_flow": get_options_projection(ticker, current_price, "bull"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -350,7 +424,7 @@ def main() -> None:
 
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence",
-        "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2",
+        "bos_confirm", "vol_confirm", "options_flow", "ma_confirm", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
         "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
@@ -363,7 +437,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -377,7 +451,7 @@ def main() -> None:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
-                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"Opts: {s['options_flow']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['age_label']})"
             )
