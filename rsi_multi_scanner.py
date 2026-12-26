@@ -24,6 +24,9 @@ MIN_RSI_GAP = 3.0
 MAX_BARS_SINCE_P2 = 6    # Drops any signal older than 6 bars
 REQUIRE_TURN_BACK = True
 
+# BOS & OBV confirmation settings
+REQUIRE_BOTH = False     # False = require BOS OR OBV | True = require BOTH BOS AND OBV
+
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 
@@ -36,6 +39,13 @@ def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, pd.NA)
     return 100 - (100 / (1 + rs))
+
+
+def compute_obv(df: pd.DataFrame) -> pd.Series:
+    if "Volume" not in df.columns:
+        return pd.Series(0.0, index=df.index)
+    direction = df["Close"].diff().fillna(0).apply(lambda x: 1 if x > 0 else (-1 if x < 0 else 0))
+    return (direction * df["Volume"].fillna(0)).cumsum()
 
 
 def find_pivots(values: pd.Series, left: int, right: int, mode: str) -> list[int]:
@@ -71,12 +81,44 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def check_bos_obv(
+    df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str
+) -> tuple[bool, bool, str]:
+    bos_ok = False
+    obv_ok = False
+
+    if p2 - p1 > 1:
+        between = df.iloc[p1 + 1 : p2]
+        if direction == "bear":
+            interim_low = float(between["Low"].min())
+            bos_ok = current_price < interim_low
+        else:
+            interim_high = float(between["High"].max())
+            bos_ok = current_price > interim_high
+
+    obv1 = float(df.loc[p1, "OBV"])
+    obv2 = float(df.loc[p2, "OBV"])
+    if direction == "bear":
+        obv_ok = obv2 < obv1
+    else:
+        obv_ok = obv2 > obv1
+
+    tags = []
+    if bos_ok:
+        tags.append("BOS")
+    if obv_ok:
+        tags.append("OBV")
+    label = "+".join(tags) if tags else "None"
+    return bos_ok, obv_ok, label
+
+
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < RSI_PERIOD + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
 
     df = df.copy()
     df["RSI"] = wilder_rsi(df["Close"], RSI_PERIOD)
+    df["OBV"] = compute_obv(df)
     df = df.dropna(subset=["RSI"]).reset_index()
     time_col = df.columns[0]
 
@@ -101,20 +143,24 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
-                signals.append({
-                    "ticker": ticker,
-                    "timeframe": timeframe,
-                    "signal": "BEARISH (SHORT)",
-                    "pivot_1_time": str(df.loc[p1, time_col])[:16],
-                    "pivot_1_price": round(price1, 2),
-                    "pivot_1_rsi": round(rsi1, 2),
-                    "pivot_2_time": str(df.loc[p2, time_col])[:16],
-                    "pivot_2_price": round(price2, 2),
-                    "pivot_2_rsi": round(rsi2, 2),
-                    "current_price": round(current_price, 2),
-                    "current_rsi": round(current_rsi, 2),
-                    "bars_since_p2": bars_since_p2,
-                })
+                bos_ok, obv_ok, conf_label = check_bos_obv(df, p1, p2, current_price, "bear")
+                passed = (bos_ok and obv_ok) if REQUIRE_BOTH else (bos_ok or obv_ok)
+                if passed:
+                    signals.append({
+                        "ticker": ticker,
+                        "timeframe": timeframe,
+                        "signal": "BEARISH (SHORT)",
+                        "confirmations": conf_label,
+                        "pivot_1_time": str(df.loc[p1, time_col])[:16],
+                        "pivot_1_price": round(price1, 2),
+                        "pivot_1_rsi": round(rsi1, 2),
+                        "pivot_2_time": str(df.loc[p2, time_col])[:16],
+                        "pivot_2_price": round(price2, 2),
+                        "pivot_2_rsi": round(rsi2, 2),
+                        "current_price": round(current_price, 2),
+                        "current_rsi": round(current_rsi, 2),
+                        "bars_since_p2": bars_since_p2,
+                    })
 
     # 2. CRITICAL BULLISH DIVERGENCE (LONG SETUP)
     lows = find_pivots(df["Low"], PIVOT_LEFT, PIVOT_RIGHT, mode="low")
@@ -131,20 +177,24 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
-                signals.append({
-                    "ticker": ticker,
-                    "timeframe": timeframe,
-                    "signal": "BULLISH (LONG)",
-                    "pivot_1_time": str(df.loc[p1, time_col])[:16],
-                    "pivot_1_price": round(price1, 2),
-                    "pivot_1_rsi": round(rsi1, 2),
-                    "pivot_2_time": str(df.loc[p2, time_col])[:16],
-                    "pivot_2_price": round(price2, 2),
-                    "pivot_2_rsi": round(rsi2, 2),
-                    "current_price": round(current_price, 2),
-                    "current_rsi": round(current_rsi, 2),
-                    "bars_since_p2": bars_since_p2,
-                })
+                bos_ok, obv_ok, conf_label = check_bos_obv(df, p1, p2, current_price, "bull")
+                passed = (bos_ok and obv_ok) if REQUIRE_BOTH else (bos_ok or obv_ok)
+                if passed:
+                    signals.append({
+                        "ticker": ticker,
+                        "timeframe": timeframe,
+                        "signal": "BULLISH (LONG)",
+                        "confirmations": conf_label,
+                        "pivot_1_time": str(df.loc[p1, time_col])[:16],
+                        "pivot_1_price": round(price1, 2),
+                        "pivot_1_rsi": round(rsi1, 2),
+                        "pivot_2_time": str(df.loc[p2, time_col])[:16],
+                        "pivot_2_price": round(price2, 2),
+                        "pivot_2_rsi": round(rsi2, 2),
+                        "current_price": round(current_price, 2),
+                        "current_rsi": round(current_rsi, 2),
+                        "bars_since_p2": bars_since_p2,
+                    })
 
     return signals
 
@@ -213,33 +263,33 @@ def main() -> None:
             seen.add(sig_id)
 
     cols = [
-        "ticker", "timeframe", "signal", "pivot_1_time", "pivot_1_price", "pivot_1_rsi",
-        "pivot_2_time", "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
-        "bars_since_p2", "scanned_at", "is_new",
+        "ticker", "timeframe", "signal", "confirmations", "pivot_1_time", "pivot_1_price",
+        "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
+        "current_price", "current_rsi", "bars_since_p2", "scanned_at", "is_new",
     ]
     if all_signals:
         df_out = pd.DataFrame(all_signals)[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(all_signals)} CRITICAL divergence(s) ({len(new_signals)} new):\n")
+        print(f"Found {len(all_signals)} CONFIRMED (BOS/OBV) divergence(s) ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "bars_since_p2", "is_new"]
+                ["ticker", "timeframe", "signal", "confirmations", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "bars_since_p2", "is_new"]
             ].to_string(index=False)
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print("No critical overbought/oversold RSI divergences detected.")
+        print("No critical RSI divergences with BOS/OBV confirmation detected.")
 
     if new_signals:
         lines = [f"CRITICAL RSI Divergence Setups ({now_utc})\n"]
         for s in new_signals:
             lines.append(
-                f"- {s['ticker']} ({s['timeframe']}) {s['signal']}: "
+                f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['confirmations']}]: "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['bars_since_p2']} bars ago)"
             )
         send_email(
-            subject=f"RSI Alert: {len(new_signals)} New Critical Setup(s)",
+            subject=f"RSI Alert: {len(new_signals)} Confirmed Setup(s)",
             body="\n".join(lines),
         )
         save_seen(seen)
