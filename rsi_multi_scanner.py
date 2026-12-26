@@ -55,6 +55,14 @@ def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
+def calc_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    high_low = df["High"] - df["Low"]
+    high_close = (df["High"] - df["Close"].shift(1)).abs()
+    low_close = (df["Low"] - df["Close"].shift(1)).abs()
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+
 def find_pivots(values: pd.Series, left: int, right: int, mode: str) -> list[int]:
     arr = values.to_numpy()
     pivots = []
@@ -128,8 +136,82 @@ def bos_confirmation_label(df: pd.DataFrame, p1: int, p2: int, current_price: fl
         return f"PENDING (Watch > ${mid_high:.2f})"
 
 
-def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> str:
-    """Returns win % (sample size) and ideal target close price based on avg winning move."""
+def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) -> str:
+    """Checks for volume exhaustion at Pivot 2 and RVOL surge on the current bar."""
+    if "Volume" not in df.columns or df["Volume"].isna().all():
+        return "N/A"
+    v1 = float(df.loc[p1, "Volume"])
+    v2 = float(df.loc[p2, "Volume"])
+    vol_ma20 = float(df.loc[max(0, last_idx - 19) : last_idx, "Volume"].mean())
+    curr_vol = float(df.loc[last_idx, "Volume"])
+    rvol = (curr_vol / vol_ma20) if vol_ma20 > 0 else 0.0
+
+    exhausted = v2 < v1
+    surge = rvol >= 1.2
+    if exhausted and surge:
+        return f"EXHAUST+SURGE (RVOL {rvol:.1f}x)"
+    if exhausted:
+        return f"EXHAUSTED (RVOL {rvol:.1f}x)"
+    if surge:
+        return f"SURGE (RVOL {rvol:.1f}x)"
+    return f"NEUTRAL (RVOL {rvol:.1f}x)"
+
+
+def candle_confirmation_label(df: pd.DataFrame, p2: int, last_idx: int, direction: str) -> str:
+    """Checks for an engulfing, hammer (bull), or shooting star (bear) at or right after Pivot 2."""
+    start = max(1, p2)
+    end = min(last_idx, p2 + 2)
+    for i in range(start, end + 1):
+        o = float(df.loc[i, "Open"])
+        h = float(df.loc[i, "High"])
+        l = float(df.loc[i, "Low"])
+        c = float(df.loc[i, "Close"])
+        po = float(df.loc[i - 1, "Open"])
+        pc = float(df.loc[i - 1, "Close"])
+        body = abs(c - o)
+        if body == 0:
+            continue
+
+        if direction == "bear":
+            upper_wick = h - max(o, c)
+            lower_wick = min(o, c) - l
+            is_engulf = (c < o) and (pc > po) and (o >= pc) and (c <= po)
+            is_star = (upper_wick >= 2 * body) and (lower_wick <= body * 0.6)
+            if is_engulf:
+                return "BEAR ENGULFING"
+            if is_star:
+                return "SHOOTING STAR"
+        else:
+            upper_wick = h - max(o, c)
+            lower_wick = min(o, c) - l
+            is_engulf = (c > o) and (pc < po) and (o <= pc) and (c >= po)
+            is_hammer = (lower_wick >= 2 * body) and (upper_wick <= body * 0.6)
+            if is_engulf:
+                return "BULL ENGULFING"
+            if is_hammer:
+                return "HAMMER"
+    return "NONE"
+
+
+def calc_stop_and_rr(p2_price: float, current_price: float, target_price: float | None, atr: float, direction: str) -> tuple[str, str]:
+    """Calculates Pivot 2 +/- 0.5*ATR(14) stop price and risk/reward ratio to target."""
+    if direction == "bear":
+        stop = p2_price + (0.5 * atr)
+        risk = stop - current_price
+        reward = (current_price - target_price) if target_price is not None else 0.0
+    else:
+        stop = p2_price - (0.5 * atr)
+        risk = current_price - stop
+        reward = (target_price - current_price) if target_price is not None else 0.0
+
+    stop_str = f"${stop:.2f}"
+    if target_price is None or risk <= 0 or reward <= 0:
+        return stop_str, "N/A"
+    return stop_str, f"{reward / risk:.2f}:1"
+
+
+def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> tuple[str, float | None]:
+    """Returns (formatted win % + target string, numeric target_price or None)."""
     price_col = "High" if direction == "bear" else "Low"
     mode = "high" if direction == "bear" else "low"
     pivots = find_pivots(df[price_col], PIVOT_LEFT, PIVOT_RIGHT, mode=mode)
@@ -172,11 +254,11 @@ def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: fl
                     win_moves.append((best_close - entry_close) / entry_close)
 
     if total == 0:
-        return "N/A (0/0)"
+        return "N/A (0/0)", None
 
     pct = (wins / total) * 100.0
     if not win_moves:
-        return f"{pct:.0f}% ({wins}/{total}) | Tgt: N/A"
+        return f"{pct:.0f}% ({wins}/{total}) | Tgt: N/A", None
 
     avg_move = sum(win_moves) / len(win_moves)
     if direction == "bear":
@@ -186,7 +268,7 @@ def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: fl
         target_price = current_p2_close * (1 + avg_move)
         move_str = f"+{avg_move * 100:.2f}%"
 
-    return f"{pct:.0f}% ({wins}/{total}) | Tgt: ${target_price:.2f} ({move_str})"
+    return f"{pct:.0f}% ({wins}/{total}) | Tgt: ${target_price:.2f} ({move_str})", target_price
 
 
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
@@ -197,7 +279,8 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
     df["RSI"] = wilder_rsi(df["Close"], RSI_PERIOD)
     df["MA5"] = df["Close"].rolling(MA_FAST).mean()
     df["MA9"] = df["Close"].rolling(MA_SLOW).mean()
-    df = df.dropna(subset=["RSI", "MA5", "MA9"]).reset_index()
+    df["ATR"] = calc_atr(df, 14)
+    df = df.dropna(subset=["RSI", "MA5", "MA9", "ATR"]).reset_index()
     time_col = df.columns[0]
 
     last_idx = len(df) - 1
@@ -206,6 +289,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
     current_price = float(df.loc[last_idx, "Close"])
     current_ma5 = float(df.loc[last_idx, "MA5"])
     current_ma9 = float(df.loc[last_idx, "MA9"])
+    current_atr = float(df.loc[last_idx, "ATR"])
 
     signals = []
 
@@ -227,13 +311,19 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
+                hist_stats, target_price = calc_historical_stats(df, "bear", p2_close)
+                stop_price, rr_ratio = calc_stop_and_rr(price2, current_price, target_price, current_atr, "bear")
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
-                    "hist_win_rate": calc_historical_stats(df, "bear", p2_close),
+                    "hist_win_rate": hist_stats,
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bear"),
+                    "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
+                    "candle_confirm": candle_confirmation_label(df, p2, last_idx, "bear"),
+                    "stop_price": stop_price,
+                    "rr_ratio": rr_ratio,
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -268,13 +358,19 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
+                hist_stats, target_price = calc_historical_stats(df, "bull", p2_close)
+                stop_price, rr_ratio = calc_stop_and_rr(price2, current_price, target_price, current_atr, "bull")
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
-                    "hist_win_rate": calc_historical_stats(df, "bull", p2_close),
+                    "hist_win_rate": hist_stats,
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bull"),
+                    "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
+                    "candle_confirm": candle_confirmation_label(df, p2, last_idx, "bull"),
+                    "stop_price": stop_price,
+                    "rr_ratio": rr_ratio,
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -350,22 +446,24 @@ def main() -> None:
     new_signals = []
 
     for ticker in TICKERS:
-        df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
-        if not df_30m.empty:
-            df_30m = normalize_df(df_30m)
-            all_signals.extend(check_divergences(ticker, "30M", df_30m))
+        try:
+            df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
+            if not df_30m.empty:
+                df_30m = normalize_df(df_30m)
+                all_signals.extend(check_divergences(ticker, "30M", df_30m))
+                all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_30m, "1h")))
+                all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_30m, "2h")))
+                all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_30m, "4h")))
+        except Exception as e:
+            print(f"DOWNLOAD ERROR ({ticker} 30M): {e}")
 
-        df_1h = yf.download(ticker, period="60d", interval="1h", progress=False, auto_adjust=False)
-        if not df_1h.empty:
-            df_1h = normalize_df(df_1h)
-            all_signals.extend(check_divergences(ticker, "1H", df_1h))
-            all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_1h, "2h")))
-            all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_1h, "4h")))
-
-        df_1d = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=False)
-        if not df_1d.empty:
-            df_1d = normalize_df(df_1d)
-            all_signals.extend(check_divergences(ticker, "1D", df_1d))
+        try:
+            df_1d = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=False)
+            if not df_1d.empty:
+                df_1d = normalize_df(df_1d)
+                all_signals.extend(check_divergences(ticker, "1D", df_1d))
+        except Exception as e:
+            print(f"DOWNLOAD ERROR ({ticker} 1D): {e}")
 
     add_mtf_confluence(all_signals)
 
@@ -380,7 +478,8 @@ def main() -> None:
 
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate",
-        "bos_confirm", "ma_confirm", "pct_from_p2", "pivot_1_time", "pivot_1_price",
+        "bos_confirm", "vol_confirm", "candle_confirm", "stop_price", "rr_ratio",
+        "ma_confirm", "pct_from_p2", "pivot_1_time", "pivot_1_price",
         "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
         "current_price", "current_rsi", "ma5", "ma9", "days_ago",
         "scanned_at", "is_new",
@@ -393,7 +492,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "bos_confirm", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "bos_confirm", "vol_confirm", "candle_confirm", "stop_price", "rr_ratio", "ma_confirm", "pct_from_p2", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -407,6 +506,8 @@ def main() -> None:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"Win/Tgt: {s['hist_win_rate']} | BOS: {s['bos_confirm']} | "
+                f"Vol: {s['vol_confirm']} | Candle: {s['candle_confirm']} | "
+                f"Stop: {s['stop_price']} | R:R {s['rr_ratio']} | "
                 f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
