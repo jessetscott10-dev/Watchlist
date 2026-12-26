@@ -36,7 +36,7 @@ MA_SLOW = 9
 
 # Max age filters
 MAX_DAYS_AFTER_P2 = 10.0   # For 30M, 1H, 2H, 4H, 1D
-MAX_WEEKS_AFTER_P2 = 4.0   # For 1W (4 weeks = 28 calendar days)
+MAX_WEEKS_AFTER_P2 = 10.0   # For 1W (4 weeks = 70 calendar days)
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
