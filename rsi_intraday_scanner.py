@@ -111,6 +111,23 @@ def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) 
         return f"NO (below {MA_FAST} & {MA_SLOW})"
 
 
+def bos_confirmation_label(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> str:
+    """Checks if price has broken the minor swing point between Pivot 1 and Pivot 2."""
+    if p2 - p1 < 2:
+        return "N/A"
+    between = df.iloc[p1 + 1 : p2]
+    if direction == "bear":
+        mid_low = float(between["Low"].min())
+        if current_price < mid_low:
+            return f"CONFIRMED (< ${mid_low:.2f})"
+        return f"PENDING (Watch < ${mid_low:.2f})"
+    else:
+        mid_high = float(between["High"].max())
+        if current_price > mid_high:
+            return f"CONFIRMED (> ${mid_high:.2f})"
+        return f"PENDING (Watch > ${mid_high:.2f})"
+
+
 def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> tuple[str, float | None]:
     """Returns (formatted win % + target string, numeric target_price or None)."""
     price_col = "High" if direction == "bear" else "Low"
@@ -222,6 +239,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
                     "hist_win_rate": hist_stats,
+                    "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bear"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -268,6 +286,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
                     "hist_win_rate": hist_stats,
+                    "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bull"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -367,7 +386,7 @@ def main() -> None:
 
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate",
-        "ma_confirm", "pct_from_p2", "pivot_1_time", "pivot_1_price",
+        "bos_confirm", "ma_confirm", "pct_from_p2", "pivot_1_time", "pivot_1_price",
         "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
         "current_price", "current_rsi", "ma5", "ma9", "days_ago",
         "scanned_at", "is_new",
@@ -380,7 +399,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} INTRADAY (15M/30M/45M) divergence(s) within {MAX_DAYS_AFTER_P2} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "bos_confirm", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -393,7 +412,8 @@ def main() -> None:
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"Win/Tgt: {s['hist_win_rate']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"Win/Tgt: {s['hist_win_rate']} | BOS: {s['bos_confirm']} | "
+                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
             )
