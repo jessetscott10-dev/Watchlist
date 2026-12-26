@@ -42,7 +42,7 @@ MAX_DAYS_AFTER_P2 = 2.0
 # Separate output & deduplication files so this won't collide with your swing report
 OUTPUT_CSV = "output/rsi_divergences_intraday.csv"
 SEEN_FILE = "seen_intraday_rsi.json"
-TF_ORDER = {"5M": 0, "15M": 1, "30M": 2}
+TF_ORDER = {"15M": 0, "30M": 1, "45M": 2}
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -65,6 +65,18 @@ def find_pivots(values: pd.Series, left: int, right: int, mode: str) -> list[int
         elif mode == "low" and arr[i] == window.min() and (window == arr[i]).sum() == 1:
             pivots.append(i)
     return pivots
+
+
+def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+    agg = {
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    }
+    cols = {k: v for k, v in agg.items() if k in df.columns}
+    return df.resample(rule).agg(cols).dropna()
 
 
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -331,15 +343,11 @@ def main() -> None:
     new_signals = []
 
     for ticker in TICKERS:
-        df_5m = yf.download(ticker, period="10d", interval="5m", progress=False, auto_adjust=False)
-        if not df_5m.empty:
-            df_5m = normalize_df(df_5m)
-            all_signals.extend(check_divergences(ticker, "5M", df_5m))
-
         df_15m = yf.download(ticker, period="30d", interval="15m", progress=False, auto_adjust=False)
         if not df_15m.empty:
             df_15m = normalize_df(df_15m)
             all_signals.extend(check_divergences(ticker, "15M", df_15m))
+            all_signals.extend(check_divergences(ticker, "45M", resample_ohlcv(df_15m, "45min")))
 
         df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
         if not df_30m.empty:
@@ -369,7 +377,7 @@ def main() -> None:
             by=["confluence_count", "days_ago"], ascending=[False, True]
         )[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(all_signals)} INTRADAY (5M/15M/30M) divergence(s) within {MAX_DAYS_AFTER_P2} days ({len(new_signals)} new):\n")
+        print(f"Found {len(all_signals)} INTRADAY (15M/30M/45M) divergence(s) within {MAX_DAYS_AFTER_P2} days ({len(new_signals)} new):\n")
         print(
             df_out[
                 ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
@@ -377,11 +385,11 @@ def main() -> None:
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print(f"No intraday (5M/15M/30M) RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within {MAX_DAYS_AFTER_P2} days.")
+        print(f"No intraday (15M/30M/45M) RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within {MAX_DAYS_AFTER_P2} days.")
 
     if new_signals:
         new_signals.sort(key=lambda x: (-x["confluence_count"], x["days_ago"]))
-        lines = [f"INTRADAY (5M/15M/30M) RSI Divergence Setups ({now_utc})\n"]
+        lines = [f"INTRADAY (15M/30M/45M) RSI Divergence Setups ({now_utc})\n"]
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
@@ -390,7 +398,7 @@ def main() -> None:
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
             )
         send_email(
-            subject=f"Intraday RSI Alert (5M/15M/30M): {len(new_signals)} New Setup(s)",
+            subject=f"Intraday RSI Alert (15M/30M/45M): {len(new_signals)} New Setup(s)",
             body="\n".join(lines),
         )
         save_seen(seen)
