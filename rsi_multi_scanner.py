@@ -34,9 +34,6 @@ REQUIRE_TURN_BACK = True # Current RSI must be turning away from Pivot 2
 MA_FAST = 5
 MA_SLOW = 9
 
-# Historical backtest look-ahead window (bars after a past Pivot 2)
-FORWARD_BARS = 10
-
 # Max age filter: 10 calendar days after Pivot 2 confirmation
 MAX_DAYS_AFTER_P2 = 10.0
 
@@ -149,67 +146,6 @@ def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) ->
     return f"NEUTRAL (RVOL {rvol:.1f}x)"
 
 
-def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> tuple[str, float | None]:
-    """Returns (formatted win % + target string, numeric target_price or None)."""
-    price_col = "High" if direction == "bear" else "Low"
-    mode = "high" if direction == "bear" else "low"
-    pivots = find_pivots(df[price_col], PIVOT_LEFT, PIVOT_RIGHT, mode=mode)
-
-    wins = 0
-    total = 0
-    win_moves = []
-    max_p2_idx = len(df) - 1 - FORWARD_BARS
-
-    for idx in range(1, len(pivots)):
-        p1, p2 = pivots[idx - 1], pivots[idx]
-        if p2 > max_p2_idx:
-            break
-        if p2 - p1 > LOOKBACK_BARS:
-            continue
-
-        price1, price2 = float(df.loc[p1, price_col]), float(df.loc[p2, price_col])
-        rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
-
-        if direction == "bear":
-            valid = (price2 > price1) and ((rsi1 - rsi2) >= MIN_RSI_GAP) and (rsi1 >= OVERBOUGHT_RSI)
-        else:
-            valid = (price2 < price1) and ((rsi2 - rsi1) >= MIN_RSI_GAP) and (rsi1 <= OVERSOLD_RSI)
-
-        if valid:
-            entry_close = float(df.loc[p2, "Close"])
-            if entry_close == 0:
-                continue
-            future_closes = df.loc[p2 + 1 : p2 + FORWARD_BARS, "Close"]
-            total += 1
-            if direction == "bear":
-                best_close = float(future_closes.min())
-                if best_close < entry_close:
-                    wins += 1
-                    win_moves.append((entry_close - best_close) / entry_close)
-            else:
-                best_close = float(future_closes.max())
-                if best_close > entry_close:
-                    wins += 1
-                    win_moves.append((best_close - entry_close) / entry_close)
-
-    if total == 0:
-        return "N/A (0/0)", None
-
-    pct = (wins / total) * 100.0
-    if not win_moves:
-        return f"{pct:.0f}% ({wins}/{total}) | Tgt: N/A", None
-
-    avg_move = sum(win_moves) / len(win_moves)
-    if direction == "bear":
-        target_price = current_p2_close * (1 - avg_move)
-        move_str = f"-{avg_move * 100:.2f}%"
-    else:
-        target_price = current_p2_close * (1 + avg_move)
-        move_str = f"+{avg_move * 100:.2f}%"
-
-    return f"{pct:.0f}% ({wins}/{total}) | Tgt: ${target_price:.2f} ({move_str})", target_price
-
-
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
@@ -239,7 +175,6 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
 
         if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= MAX_DAYS_AFTER_P2):
             price1, price2 = float(df.loc[p1, "High"]), float(df.loc[p2, "High"])
-            p2_close = float(df.loc[p2, "Close"])
             rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
 
             is_higher_high = price2 > price1
@@ -248,13 +183,11 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
-                hist_stats, _ = calc_historical_stats(df, "bear", p2_close)
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
-                    "hist_win_rate": hist_stats,
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bear"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
@@ -282,7 +215,6 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
 
         if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= MAX_DAYS_AFTER_P2):
             price1, price2 = float(df.loc[p1, "Low"]), float(df.loc[p2, "Low"])
-            p2_close = float(df.loc[p2, "Close"])
             rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
 
             is_lower_low = price2 < price1
@@ -291,13 +223,11 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
-                hist_stats, _ = calc_historical_stats(df, "bull", p2_close)
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
-                    "hist_win_rate": hist_stats,
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bull"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
@@ -406,7 +336,7 @@ def main() -> None:
             seen.add(sig_id)
 
     cols = [
-        "ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate",
+        "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
@@ -420,7 +350,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "hist_win_rate", "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -433,8 +363,8 @@ def main() -> None:
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"Win/Tgt: {s['hist_win_rate']} | BOS: {s['bos_confirm']} | "
-                f"Vol: {s['vol_confirm']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
+                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
             )
