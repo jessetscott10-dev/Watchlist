@@ -6,7 +6,6 @@ from email.message import EmailMessage
 import pandas as pd
 import yfinance as yf
 
-# Exact same ticker list (yfinance uses "BTC-USD" for Bitcoin)
 TICKERS = [
     "QQQ", "IWM", "SPY", "AAPL", "MSFT", "XLE", "XLF", "TLT", "DIA",
     "UNH", "BTC-USD", "NVDA", "INTC", "PFE", "TGT", "REMX", "GLD", "SLV",
@@ -22,10 +21,10 @@ PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
 LOOKBACK_BARS = 60
 
-# Stricter / higher extreme RSI levels
-OVERBOUGHT_RSI = 72.0    # Bearish: Pivot 1 must be at or above 72
-OVERSOLD_RSI = 28.0      # Bullish: Pivot 1 must be at or below 28
-MIN_RSI_GAP = 4.0        # Minimum RSI difference between Pivot 1 and Pivot 2
+# Balanced extreme RSI levels
+OVERBOUGHT_RSI = 67.0    # Bearish: Pivot 1 must be at or above 67
+OVERSOLD_RSI = 32.0      # Bullish: Pivot 1 must be at or below 32
+MIN_RSI_GAP = 3.0        # Minimum RSI difference between Pivot 1 and Pivot 2
 REQUIRE_TURN_BACK = True # Current RSI must be turning away from Pivot 2
 
 # Moving average confirmation periods
@@ -125,10 +124,10 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
 
     signals = []
 
-    # 1. HIGH-LEVEL BEARISH DIVERGENCE (SHORT SETUP)
+    # 1. BEARISH DIVERGENCE (SHORT SETUP) — checks last 2 consecutive pivot pairs
     highs = find_pivots(df["High"], PIVOT_LEFT, PIVOT_RIGHT, mode="high")
-    if len(highs) >= 2:
-        p1, p2 = highs[-2], highs[-1]
+    for idx in range(len(highs) - 1, max(0, len(highs) - 3), -1):
+        p1, p2 = highs[idx - 1], highs[idx]
         p2_time = pd.Timestamp(df.loc[p2, time_col])
         days_ago = (current_time - p2_time).total_seconds() / 86400.0
 
@@ -159,11 +158,12 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
                 })
+                break
 
-    # 2. EXTREME BULLISH DIVERGENCE (LONG SETUP)
+    # 2. BULLISH DIVERGENCE (LONG SETUP) — checks last 2 consecutive pivot pairs
     lows = find_pivots(df["Low"], PIVOT_LEFT, PIVOT_RIGHT, mode="low")
-    if len(lows) >= 2:
-        p1, p2 = lows[-2], lows[-1]
+    for idx in range(len(lows) - 1, max(0, len(lows) - 3), -1):
+        p1, p2 = lows[idx - 1], lows[idx]
         p2_time = pd.Timestamp(df.loc[p2, time_col])
         days_ago = (current_time - p2_time).total_seconds() / 86400.0
 
@@ -194,6 +194,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
                 })
+                break
 
     return signals
 
@@ -240,13 +241,11 @@ def main() -> None:
     new_signals = []
 
     for ticker in TICKERS:
-        # 30M
         df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
         if not df_30m.empty:
             df_30m = normalize_df(df_30m)
             all_signals.extend(check_divergences(ticker, "30M", df_30m))
 
-        # 1H, 2H, 4H
         df_1h = yf.download(ticker, period="60d", interval="1h", progress=False, auto_adjust=False)
         if not df_1h.empty:
             df_1h = normalize_df(df_1h)
@@ -254,7 +253,6 @@ def main() -> None:
             all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_1h, "2h")))
             all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_1h, "4h")))
 
-        # 1D
         df_1d = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=False)
         if not df_1d.empty:
             df_1d = normalize_df(df_1d)
@@ -277,7 +275,7 @@ def main() -> None:
     if all_signals:
         df_out = pd.DataFrame(all_signals)[cols].sort_values(by="days_ago", ascending=True)
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(all_signals)} EXTREME divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
+        print(f"Found {len(all_signals)} divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
         print(
             df_out[
                 ["ticker", "timeframe", "signal", "ma_confirm", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "days_ago", "is_new"]
@@ -285,10 +283,10 @@ def main() -> None:
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print(f"No extreme RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within the last {int(MAX_DAYS_AFTER_P2)} days.")
+        print(f"No RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within the last {int(MAX_DAYS_AFTER_P2)} days.")
 
     if new_signals:
-        lines = [f"EXTREME RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)} Days Old\n"]
+        lines = [f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)} Days Old\n"]
         for s in sorted(new_signals, key=lambda x: x["days_ago"]):
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} | MA: {s['ma_confirm']} | "
@@ -296,7 +294,7 @@ def main() -> None:
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']} days ago)"
             )
         send_email(
-            subject=f"Extreme RSI Alert: {len(new_signals)} New Setup(s)",
+            subject=f"RSI Alert: {len(new_signals)} New Setup(s)",
             body="\n".join(lines),
         )
         save_seen(seen)
