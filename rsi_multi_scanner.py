@@ -109,8 +109,8 @@ def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) 
         return f"NO (below {MA_FAST} & {MA_SLOW})"
 
 
-def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> tuple[str, float | None]:
-    """Returns (formatted win % + target string, numeric target_price or None)."""
+def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: float) -> str:
+    """Returns win % (sample size) and ideal target close price based on avg winning move."""
     price_col = "High" if direction == "bear" else "Low"
     mode = "high" if direction == "bear" else "low"
     pivots = find_pivots(df[price_col], PIVOT_LEFT, PIVOT_RIGHT, mode=mode)
@@ -153,11 +153,11 @@ def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: fl
                     win_moves.append((best_close - entry_close) / entry_close)
 
     if total == 0:
-        return "N/A (0/0)", None
+        return "N/A (0/0)"
 
     pct = (wins / total) * 100.0
     if not win_moves:
-        return f"{pct:.0f}% ({wins}/{total}) | Tgt: N/A", None
+        return f"{pct:.0f}% ({wins}/{total}) | Tgt: N/A"
 
     avg_move = sum(win_moves) / len(win_moves)
     if direction == "bear":
@@ -167,7 +167,7 @@ def calc_historical_stats(df: pd.DataFrame, direction: str, current_p2_close: fl
         target_price = current_p2_close * (1 + avg_move)
         move_str = f"+{avg_move * 100:.2f}%"
 
-    return f"{pct:.0f}% ({wins}/{total}) | Tgt: ${target_price:.2f} ({move_str})", target_price
+    return f"{pct:.0f}% ({wins}/{total}) | Tgt: ${target_price:.2f} ({move_str})"
 
 
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
@@ -208,18 +208,12 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
-                hist_stats, target_price = calc_historical_stats(df, "bear", p2_close)
-                # Skip if price has already tagged the expected downward target after Pivot 2
-                if target_price is not None and p2 < last_idx:
-                    if float(df.loc[p2 + 1 :, "Low"].min()) <= target_price:
-                        continue
-
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
-                    "hist_win_rate": hist_stats,
+                    "hist_win_rate": calc_historical_stats(df, "bear", p2_close),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -254,18 +248,12 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
-                hist_stats, target_price = calc_historical_stats(df, "bull", p2_close)
-                # Skip if price has already tagged the expected upward target after Pivot 2
-                if target_price is not None and p2 < last_idx:
-                    if float(df.loc[p2 + 1 :, "High"].max()) >= target_price:
-                        continue
-
                 pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
-                    "hist_win_rate": hist_stats,
+                    "hist_win_rate": calc_historical_stats(df, "bull", p2_close),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
