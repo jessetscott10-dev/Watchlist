@@ -39,7 +39,7 @@ MAX_DAYS_AFTER_P2 = 10.0
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
-TF_ORDER = {"15M": 0, "30M": 1, "1H": 2, "2H": 3, "4H": 4, "1D": 5}
+TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -306,24 +306,24 @@ def main() -> None:
 
     for ticker in TICKERS:
         try:
-            df_15m = yf.download(ticker, period="30d", interval="15m", progress=False, auto_adjust=False)
-            if not df_15m.empty:
-                df_15m = normalize_df(df_15m)
-                all_signals.extend(check_divergences(ticker, "15M", df_15m))
-                all_signals.extend(check_divergences(ticker, "30M", resample_ohlcv(df_15m, "30min")))
-                all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_15m, "1h")))
-                all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_15m, "2h")))
-                all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_15m, "4h")))
+            df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
+            if not df_30m.empty:
+                df_30m = normalize_df(df_30m)
+                all_signals.extend(check_divergences(ticker, "30M", df_30m))
+                all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_30m, "1h")))
+                all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_30m, "2h")))
+                all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_30m, "4h")))
         except Exception as e:
-            print(f"DOWNLOAD ERROR ({ticker} 15M): {e}")
+            print(f"DOWNLOAD ERROR ({ticker} 30M): {e}")
 
         try:
-            df_1d = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=False)
+            df_1d = yf.download(ticker, period="3y", interval="1d", progress=False, auto_adjust=False)
             if not df_1d.empty:
                 df_1d = normalize_df(df_1d)
                 all_signals.extend(check_divergences(ticker, "1D", df_1d))
+                all_signals.extend(check_divergences(ticker, "1W", resample_ohlcv(df_1d, "W-FRI")))
         except Exception as e:
-            print(f"DOWNLOAD ERROR ({ticker} 1D): {e}")
+            print(f"DOWNLOAD ERROR ({ticker} 1D/1W): {e}")
 
     add_mtf_confluence(all_signals)
 
