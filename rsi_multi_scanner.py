@@ -1,6 +1,7 @@
 import json
 import os
 import smtplib
+from collections import defaultdict
 from datetime import datetime, timezone
 from email.message import EmailMessage
 import pandas as pd
@@ -36,6 +37,7 @@ MAX_DAYS_AFTER_P2 = 10.0
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
+TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4}
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -141,11 +143,13 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
+                pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
+                    "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
                     "pivot_1_price": round(price1, 2),
                     "pivot_1_rsi": round(rsi1, 2),
@@ -177,11 +181,13 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
+                pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                 signals.append({
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
+                    "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
                     "pivot_1_price": round(price1, 2),
                     "pivot_1_rsi": round(rsi1, 2),
@@ -197,6 +203,20 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                 break
 
     return signals
+
+
+def add_mtf_confluence(signals: list[dict]) -> None:
+    grouped = defaultdict(set)
+    for s in signals:
+        grouped[(s["ticker"], s["signal"])].add(s["timeframe"])
+
+    for s in signals:
+        tfs = sorted(grouped[(s["ticker"], s["signal"])], key=lambda x: TF_ORDER.get(x, 99))
+        s["confluence_count"] = len(tfs)
+        if len(tfs) > 1:
+            s["mtf_confluence"] = f"{len(tfs)}TF ({'+'.join(tfs)})"
+        else:
+            s["mtf_confluence"] = "1TF"
 
 
 def load_seen() -> set:
@@ -258,6 +278,8 @@ def main() -> None:
             df_1d = normalize_df(df_1d)
             all_signals.extend(check_divergences(ticker, "1D", df_1d))
 
+    add_mtf_confluence(all_signals)
+
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     for s in all_signals:
         s["scanned_at"] = now_utc
@@ -268,17 +290,20 @@ def main() -> None:
             seen.add(sig_id)
 
     cols = [
-        "ticker", "timeframe", "signal", "ma_confirm", "pivot_1_time", "pivot_1_price",
-        "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
-        "current_price", "current_rsi", "ma5", "ma9", "days_ago", "scanned_at", "is_new",
+        "ticker", "timeframe", "signal", "mtf_confluence", "ma_confirm", "pct_from_p2",
+        "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time", "pivot_2_price",
+        "pivot_2_rsi", "current_price", "current_rsi", "ma5", "ma9", "days_ago",
+        "scanned_at", "is_new",
     ]
     if all_signals:
-        df_out = pd.DataFrame(all_signals)[cols].sort_values(by="days_ago", ascending=True)
+        df_out = pd.DataFrame(all_signals).sort_values(
+            by=["confluence_count", "days_ago"], ascending=[False, True]
+        )[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
         print(f"Found {len(all_signals)} divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "ma_confirm", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "ma_confirm", "pct_from_p2", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -286,12 +311,14 @@ def main() -> None:
         print(f"No RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within the last {int(MAX_DAYS_AFTER_P2)} days.")
 
     if new_signals:
+        new_signals.sort(key=lambda x: (-x["confluence_count"], x["days_ago"]))
         lines = [f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)} Days Old\n"]
-        for s in sorted(new_signals, key=lambda x: x["days_ago"]):
+        for s in new_signals:
             lines.append(
-                f"- {s['ticker']} ({s['timeframe']}) {s['signal']} | MA: {s['ma_confirm']} | "
+                f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
+                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
-                f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']} days ago)"
+                f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
             )
         send_email(
             subject=f"RSI Alert: {len(new_signals)} New Setup(s)",
