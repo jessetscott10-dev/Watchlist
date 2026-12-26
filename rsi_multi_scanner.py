@@ -71,18 +71,6 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def check_bos(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> bool:
-    if p2 - p1 <= 1:
-        return False
-    between = df.iloc[p1 + 1 : p2]
-    if direction == "bear":
-        interim_low = float(between["Low"].min())
-        return current_price < interim_low
-    else:
-        interim_high = float(between["High"].max())
-        return current_price > interim_high
-
-
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < RSI_PERIOD + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
@@ -98,7 +86,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
 
     signals = []
 
-    # 1. CRITICAL BEARISH DIVERGENCE (SHORT SETUP) + BOS
+    # 1. CRITICAL BEARISH DIVERGENCE (SHORT SETUP)
     highs = find_pivots(df["High"], PIVOT_LEFT, PIVOT_RIGHT, mode="high")
     if len(highs) >= 2:
         p1, p2 = highs[-2], highs[-1]
@@ -113,23 +101,22 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi < rsi2)
 
             if is_higher_high and is_lower_rsi and is_extreme and is_turning:
-                if check_bos(df, p1, p2, current_price, "bear"):
-                    signals.append({
-                        "ticker": ticker,
-                        "timeframe": timeframe,
-                        "signal": "BEARISH (SHORT)",
-                        "pivot_1_time": str(df.loc[p1, time_col])[:16],
-                        "pivot_1_price": round(price1, 2),
-                        "pivot_1_rsi": round(rsi1, 2),
-                        "pivot_2_time": str(df.loc[p2, time_col])[:16],
-                        "pivot_2_price": round(price2, 2),
-                        "pivot_2_rsi": round(rsi2, 2),
-                        "current_price": round(current_price, 2),
-                        "current_rsi": round(current_rsi, 2),
-                        "bars_since_p2": bars_since_p2,
-                    })
+                signals.append({
+                    "ticker": ticker,
+                    "timeframe": timeframe,
+                    "signal": "BEARISH (SHORT)",
+                    "pivot_1_time": str(df.loc[p1, time_col])[:16],
+                    "pivot_1_price": round(price1, 2),
+                    "pivot_1_rsi": round(rsi1, 2),
+                    "pivot_2_time": str(df.loc[p2, time_col])[:16],
+                    "pivot_2_price": round(price2, 2),
+                    "pivot_2_rsi": round(rsi2, 2),
+                    "current_price": round(current_price, 2),
+                    "current_rsi": round(current_rsi, 2),
+                    "bars_since_p2": bars_since_p2,
+                })
 
-    # 2. CRITICAL BULLISH DIVERGENCE (LONG SETUP) + BOS
+    # 2. CRITICAL BULLISH DIVERGENCE (LONG SETUP)
     lows = find_pivots(df["Low"], PIVOT_LEFT, PIVOT_RIGHT, mode="low")
     if len(lows) >= 2:
         p1, p2 = lows[-2], lows[-1]
@@ -144,21 +131,20 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
             is_turning = (not REQUIRE_TURN_BACK) or (current_rsi > rsi2)
 
             if is_lower_low and is_higher_rsi and is_extreme and is_turning:
-                if check_bos(df, p1, p2, current_price, "bull"):
-                    signals.append({
-                        "ticker": ticker,
-                        "timeframe": timeframe,
-                        "signal": "BULLISH (LONG)",
-                        "pivot_1_time": str(df.loc[p1, time_col])[:16],
-                        "pivot_1_price": round(price1, 2),
-                        "pivot_1_rsi": round(rsi1, 2),
-                        "pivot_2_time": str(df.loc[p2, time_col])[:16],
-                        "pivot_2_price": round(price2, 2),
-                        "pivot_2_rsi": round(rsi2, 2),
-                        "current_price": round(current_price, 2),
-                        "current_rsi": round(current_rsi, 2),
-                        "bars_since_p2": bars_since_p2,
-                    })
+                signals.append({
+                    "ticker": ticker,
+                    "timeframe": timeframe,
+                    "signal": "BULLISH (LONG)",
+                    "pivot_1_time": str(df.loc[p1, time_col])[:16],
+                    "pivot_1_price": round(price1, 2),
+                    "pivot_1_rsi": round(rsi1, 2),
+                    "pivot_2_time": str(df.loc[p2, time_col])[:16],
+                    "pivot_2_price": round(price2, 2),
+                    "pivot_2_rsi": round(rsi2, 2),
+                    "current_price": round(current_price, 2),
+                    "current_rsi": round(current_rsi, 2),
+                    "bars_since_p2": bars_since_p2,
+                })
 
     return signals
 
@@ -234,7 +220,7 @@ def main() -> None:
     if all_signals:
         df_out = pd.DataFrame(all_signals)[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(all_signals)} CRITICAL + BOS divergence(s) ({len(new_signals)} new):\n")
+        print(f"Found {len(all_signals)} CRITICAL divergence(s) ({len(new_signals)} new):\n")
         print(
             df_out[
                 ["ticker", "timeframe", "signal", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "bars_since_p2", "is_new"]
@@ -242,18 +228,18 @@ def main() -> None:
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print("No critical RSI divergences with BOS confirmation detected.")
+        print("No critical overbought/oversold RSI divergences detected.")
 
     if new_signals:
-        lines = [f"CRITICAL RSI + BOS Setups ({now_utc})\n"]
+        lines = [f"CRITICAL RSI Divergence Setups ({now_utc})\n"]
         for s in new_signals:
             lines.append(
-                f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [BOS]: "
+                f"- {s['ticker']} ({s['timeframe']}) {s['signal']}: "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['bars_since_p2']} bars ago)"
             )
         send_email(
-            subject=f"RSI + BOS Alert: {len(new_signals)} New Setup(s)",
+            subject=f"RSI Alert: {len(new_signals)} New Critical Setup(s)",
             body="\n".join(lines),
         )
         save_seen(seen)
