@@ -2,8 +2,7 @@ name: Intraday RSI Scanner (5M/15M/30M)
 
 on:
   workflow_dispatch:
-  schedule:intraday_scan.yml
-    # Runs weekdays at 13:00 UTC (6:00 AM MST / 8:00 AM EST)
+  schedule:
     - cron: "0 13 * * 1-5"
 
 permissions:
