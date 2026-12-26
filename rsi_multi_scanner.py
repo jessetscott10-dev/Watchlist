@@ -23,6 +23,10 @@ OVERSOLD_RSI = 28.0      # Bullish: Pivot 1 must be at or below 28
 MIN_RSI_GAP = 4.0        # Minimum RSI difference between Pivot 1 and Pivot 2
 REQUIRE_TURN_BACK = True # Current RSI must be turning away from Pivot 2
 
+# Moving average confirmation periods
+MA_FAST = 5
+MA_SLOW = 9
+
 # Max age filter: 10 calendar days after Pivot 2 confirmation
 MAX_DAYS_AFTER_P2 = 10.0
 
@@ -73,19 +77,46 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) -> str:
+    if direction == "bear":
+        b5 = price < ma5
+        b9 = price < ma9
+        if b5 and b9:
+            return f"BELOW {MA_FAST} & {MA_SLOW} (YES)"
+        if b5:
+            return f"BELOW {MA_FAST} only"
+        if b9:
+            return f"BELOW {MA_SLOW} only"
+        return f"NO (above {MA_FAST} & {MA_SLOW})"
+    else:
+        a5 = price > ma5
+        a9 = price > ma9
+        if a5 and a9:
+            return f"ABOVE {MA_FAST} & {MA_SLOW} (YES)"
+        if a5:
+            return f"ABOVE {MA_FAST} only"
+        if a9:
+            return f"ABOVE {MA_SLOW} only"
+        return f"NO (below {MA_FAST} & {MA_SLOW})"
+
+
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
-    if len(df) < RSI_PERIOD + PIVOT_LEFT + PIVOT_RIGHT + 10:
+    if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
 
     df = df.copy()
     df["RSI"] = wilder_rsi(df["Close"], RSI_PERIOD)
-    df = df.dropna(subset=["RSI"]).reset_index()
+    df["MA5"] = df["Close"].rolling(MA_FAST).mean()
+    df["MA9"] = df["Close"].rolling(MA_SLOW).mean()
+    df = df.dropna(subset=["RSI", "MA5", "MA9"]).reset_index()
     time_col = df.columns[0]
 
     last_idx = len(df) - 1
     current_time = pd.Timestamp(df.loc[last_idx, time_col])
     current_rsi = float(df.loc[last_idx, "RSI"])
     current_price = float(df.loc[last_idx, "Close"])
+    current_ma5 = float(df.loc[last_idx, "MA5"])
+    current_ma9 = float(df.loc[last_idx, "MA9"])
 
     signals = []
 
@@ -110,6 +141,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BEARISH (SHORT)",
+                    "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
                     "pivot_1_price": round(price1, 2),
                     "pivot_1_rsi": round(rsi1, 2),
@@ -118,6 +150,8 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "pivot_2_rsi": round(rsi2, 2),
                     "current_price": round(current_price, 2),
                     "current_rsi": round(current_rsi, 2),
+                    "ma5": round(current_ma5, 2),
+                    "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
                 })
 
@@ -142,6 +176,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ticker": ticker,
                     "timeframe": timeframe,
                     "signal": "BULLISH (LONG)",
+                    "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
                     "pivot_1_price": round(price1, 2),
                     "pivot_1_rsi": round(rsi1, 2),
@@ -150,6 +185,8 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "pivot_2_rsi": round(rsi2, 2),
                     "current_price": round(current_price, 2),
                     "current_rsi": round(current_rsi, 2),
+                    "ma5": round(current_ma5, 2),
+                    "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
                 })
 
@@ -228,9 +265,9 @@ def main() -> None:
             seen.add(sig_id)
 
     cols = [
-        "ticker", "timeframe", "signal", "pivot_1_time", "pivot_1_price", "pivot_1_rsi",
-        "pivot_2_time", "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
-        "days_ago", "scanned_at", "is_new",
+        "ticker", "timeframe", "signal", "ma_confirm", "pivot_1_time", "pivot_1_price",
+        "pivot_1_rsi", "pivot_2_time", "pivot_2_price", "pivot_2_rsi",
+        "current_price", "current_rsi", "ma5", "ma9", "days_ago", "scanned_at", "is_new",
     ]
     if all_signals:
         df_out = pd.DataFrame(all_signals)[cols].sort_values(by="days_ago", ascending=True)
@@ -238,7 +275,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} EXTREME divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "ma_confirm", "pivot_1_rsi", "pivot_2_rsi", "current_rsi", "current_price", "days_ago", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -249,7 +286,7 @@ def main() -> None:
         lines = [f"EXTREME RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)} Days Old\n"]
         for s in sorted(new_signals, key=lambda x: x["days_ago"]):
             lines.append(
-                f"- {s['ticker']} ({s['timeframe']}) {s['signal']}: "
+                f"- {s['ticker']} ({s['timeframe']}) {s['signal']} | MA: {s['ma_confirm']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']} days ago)"
             )
