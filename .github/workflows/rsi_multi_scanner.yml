@@ -1,0 +1,48 @@
+name: Multi-Timeframe RSI Scanner (1H/2H/1D)
+
+on:
+  schedule:
+    # 14:00 UTC = 9:00 AM EST (pre-market) | 21:30 UTC = 4:30 PM EST (after close)
+    - cron: "0 14 * * 1-5"
+    - cron: "30 21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install pandas yfinance
+
+      - name: Run multi-timeframe RSI scanner
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: python rsi_multi_scanner.py
+
+      - name: Upload CSV artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsi-multi-scanner-csv
+          path: output/rsi_divergences.csv
+          if-no-files-found: ignore
+
+      - name: Commit updated seen signals
+        run: |
+          if [ -f seen_multi_rsi.json ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add seen_multi_rsi.json
+            git diff --cached --quiet || (git commit -m "Update seen multi-timeframe RSI signals" && git push)
+          fi
