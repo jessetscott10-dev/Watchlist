@@ -15,8 +15,7 @@ TICKERS = [
     "SPCX", "RKLB", "TTD", "MRK", "CAG", "KHC",
     "CLX", "PEP", "NOG", "FDX", "BA", "IIPR", "C", "HD",
     "CRM", "SNOW", "ACN", "IBM", "CELH", "LMT", "ADBE", "NVO",
-    "MCD", "RBLX", "WMT", "POOL", "DE", "LULU", "DEO", "BABA", "ANT",
-    "NBIS", "BE", "CRWV",
+    "MCD", "RBLX", "WMT", "POOL", "DE", "LULU", "DEO", "BABA", "^VIX",
 ]
 
 RSI_PERIOD = 14
