@@ -44,5 +44,5 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add seen_multi_rsi.json
-            git diff --cached --quiet || (git commit -m "Update seen multi-timeframe RSI signals" && git push)
+            git diff --cached --quiet || (git commit -m "Update seen multi-timeframe RSI signals" && git pull --rebase origin main && git push)
           fi
