@@ -10,6 +10,11 @@ import yfinance as yf
 TICKERS = [
     "QQQ", "IWM", "SPY", "AAPL", "MSFT", "XLE", "XLF", "TLT", "DIA",
     "UNH", "BTC-USD", "NVDA", "INTC", "PFE", "TGT", "REMX", "GLD", "SLV",
+    "NOW", "USO", "AMD", "SNDK", "MU",
+    "META", "NFLX", "JPM", "GOOGL", "AMZN", "NKE", "ORCL", "PLTR",
+    "SPCX", "RKLB", "TTD", "MRK", "CAG", "KHC",
+    "CLX", "PEP", "NOG", "FDX", "BA", "IIPR", "C", "HD",
+    "CRM", "SNOW", "ACN", "IBM", "CELH", "LMT", "ADBE", "NVO",
 ]
 
 RSI_PERIOD = 14
