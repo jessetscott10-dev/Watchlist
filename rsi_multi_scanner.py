@@ -34,8 +34,9 @@ REQUIRE_TURN_BACK = True # Current RSI must be turning away from Pivot 2
 MA_FAST = 5
 MA_SLOW = 9
 
-# Max age filter: 10 calendar days after Pivot 2 confirmation
-MAX_DAYS_AFTER_P2 = 10.0
+# Max age filters
+MAX_DAYS_AFTER_P2 = 10.0   # For 30M, 1H, 2H, 4H, 1D
+MAX_WEEKS_AFTER_P2 = 4.0   # For 1W (4 weeks = 28 calendar days)
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
@@ -146,6 +147,13 @@ def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) ->
     return f"NEUTRAL (RVOL {rvol:.1f}x)"
 
 
+def format_age_label(days_ago: float, timeframe: str) -> str:
+    """Shows weeks ago for 1W and days ago for all other timeframes."""
+    if timeframe == "1W":
+        return f"{days_ago / 7.0:.1f}w ago"
+    return f"{days_ago:.1f}d ago"
+
+
 def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
     if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
@@ -164,6 +172,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
     current_ma5 = float(df.loc[last_idx, "MA5"])
     current_ma9 = float(df.loc[last_idx, "MA9"])
 
+    max_days = (MAX_WEEKS_AFTER_P2 * 7.0) if timeframe == "1W" else MAX_DAYS_AFTER_P2
     signals = []
 
     # 1. BEARISH DIVERGENCE (SHORT SETUP) — checks last 2 consecutive pivot pairs
@@ -173,7 +182,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
         p2_time = pd.Timestamp(df.loc[p2, time_col])
         days_ago = (current_time - p2_time).total_seconds() / 86400.0
 
-        if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= MAX_DAYS_AFTER_P2):
+        if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= max_days):
             price1, price2 = float(df.loc[p1, "High"]), float(df.loc[p2, "High"])
             rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
 
@@ -203,6 +212,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ma5": round(current_ma5, 2),
                     "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
+                    "age_label": format_age_label(days_ago, timeframe),
                 })
                 break
 
@@ -213,7 +223,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
         p2_time = pd.Timestamp(df.loc[p2, time_col])
         days_ago = (current_time - p2_time).total_seconds() / 86400.0
 
-        if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= MAX_DAYS_AFTER_P2):
+        if (p2 - p1 <= LOOKBACK_BARS) and (0 <= days_ago <= max_days):
             price1, price2 = float(df.loc[p1, "Low"]), float(df.loc[p2, "Low"])
             rsi1, rsi2 = float(df.loc[p1, "RSI"]), float(df.loc[p2, "RSI"])
 
@@ -243,6 +253,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "ma5": round(current_ma5, 2),
                     "ma9": round(current_ma9, 2),
                     "days_ago": round(days_ago, 1),
+                    "age_label": format_age_label(days_ago, timeframe),
                 })
                 break
 
@@ -341,33 +352,33 @@ def main() -> None:
         "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
-        "ma5", "ma9", "days_ago", "scanned_at", "is_new",
+        "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
     ]
     if all_signals:
         df_out = pd.DataFrame(all_signals).sort_values(
             by=["days_ago", "confluence_count"], ascending=[True, False]
         )[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(all_signals)} divergence(s) within {int(MAX_DAYS_AFTER_P2)} days ({len(new_signals)} new):\n")
+        print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2", "days_ago", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print(f"No RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within the last {int(MAX_DAYS_AFTER_P2)} days.")
+        print(f"No RSI divergences (>= {OVERBOUGHT_RSI} / <= {OVERSOLD_RSI}) found within {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w (1W).")
 
     if new_signals:
         new_signals.sort(key=lambda x: (x["days_ago"], -x["confluence_count"]))
-        lines = [f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)} Days Old\n"]
+        lines = [f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w (1W)\n"]
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
                 f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
-                f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['days_ago']}d ago)"
+                f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['age_label']})"
             )
         send_email(
             subject=f"RSI Alert: {len(new_signals)} New Setup(s)",
