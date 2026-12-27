@@ -37,7 +37,7 @@ MA_FAST = 5
 MA_SLOW = 9
 
 # Max age filters
-MAX_DAYS_AFTER_P2 = 10.0   # For 30M, 1H, 2H, 4H, 1D
+MAX_DAYS_AFTER_P2 = 10.0   # For 15M, 30M, 1H, 2H, 4H, 1D
 MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 
 # Target Days To Expiration (DTE) mapped to each timeframe
@@ -65,7 +65,7 @@ TF_DTE_LABEL = {
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
-TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
+TF_ORDER = {"15M": 0, "30M": 1, "1H": 2, "2H": 3, "4H": 4, "1D": 5, "1W": 6}
 
 _options_cache: dict[str, str] = {}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
@@ -337,7 +337,6 @@ def suggest_option_play(
         return f"{opt_type} ({expiry}, {actual_dte} DTE) — chain unavailable"
 
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
-    strikes = df_opt["strike"].to_numpy()
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
 
     # 1. Not confirmed yet -> give target contract to watch, don't burn theta yet
@@ -356,7 +355,6 @@ def suggest_option_play(
     prefix = "" if (bos_ok and ma_ok) else "EARLY: "
     conv = " (High Conv.)" if (bos_ok and ma_ok and aligned and confluence_count >= 2) else ""
 
-    # Helper to pick an ITM single leg (~1-2 strikes ITM)
     def single_itm_text() -> str:
         if is_bull:
             idx = max(0, atm_idx - 1)
@@ -369,7 +367,6 @@ def suggest_option_play(
             f"@ ${px:.2f} (${px * 100:.0f}/ct) | {actual_dte} DTE{conv}"
         )
 
-    # Helper to pick a vertical debit spread (~ATM long leg, ~5% OTM short leg)
     def debit_spread_text() -> str:
         long_row = df_opt.iloc[atm_idx]
         long_strike = float(long_row["strike"])
@@ -575,6 +572,14 @@ def main() -> None:
     new_signals = []
 
     for ticker in TICKERS:
+        try:
+            df_15m = yf.download(ticker, period="60d", interval="15m", progress=False, auto_adjust=False)
+            if not df_15m.empty:
+                df_15m = normalize_df(df_15m)
+                all_signals.extend(check_divergences(ticker, "15M", df_15m))
+        except Exception as e:
+            print(f"DOWNLOAD ERROR ({ticker} 15M): {e}")
+
         try:
             df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
             if not df_30m.empty:
