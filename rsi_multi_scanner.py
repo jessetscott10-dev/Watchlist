@@ -328,6 +328,22 @@ def get_sr_context(
         return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)", nearest_p
 
 
+def _prob_of_touch(current_price: float, target_price: float, dte: int, iv_pct: float | None) -> int | None:
+    """Calculates % probability that spot touches target_price before expiry (based on IV & DTE)."""
+    if current_price <= 0 or target_price <= 0 or dte <= 0 or not iv_pct or iv_pct <= 0:
+        return None
+    if target_price == current_price:
+        return 100
+    sigma = iv_pct / 100.0
+    t = max(dte, 1) / 365.0
+    denom = sigma * math.sqrt(t)
+    if denom <= 0:
+        return None
+    dist = abs(math.log(target_price / current_price))
+    prob = 2.0 * _norm_cdf(-dist / denom) * 100.0
+    return int(round(max(1.0, min(99.0, prob))))
+
+
 def compute_trade_levels(
     current_price: float,
     pivot_2_price: float,
@@ -335,27 +351,53 @@ def compute_trade_levels(
     df_1d: pd.DataFrame | None,
     nearest_sr: float | None,
     exp_pct: float | None,
-) -> tuple[float | None, float | None, float | None]:
+    dte: int,
+    iv_pct: float | None,
+) -> dict:
+    empty = {
+        "stop_loss": None, "rr_ratio": None,
+        "target_1": None, "t1_prob": "N/A",
+        "target_2": None, "t2_prob": "N/A",
+        "target_3": None, "t3_prob": "N/A",
+    }
     if current_price <= 0:
-        return None, None, None
+        return empty
+
     atr = calc_atr(df_1d, 14)
     buf = 0.5 * atr if atr > 0 else current_price * 0.01
+    move_pct = (exp_pct / 100.0) if (exp_pct and exp_pct > 0) else 0.05
 
     if direction == "bull":
         stop = min(pivot_2_price - buf, current_price * 0.99)
         risk = current_price - stop
-        exp_target = current_price * (1.0 + (exp_pct / 100.0)) if (exp_pct and exp_pct > 0) else current_price * 1.05
-        target = min(nearest_sr, exp_target) if (nearest_sr and nearest_sr > current_price) else exp_target
-        reward = target - current_price
+        exp_t2 = current_price * (1.0 + move_pct)
+        exp_t3 = current_price * (1.0 + move_pct * 1.5)
+        t1 = min(nearest_sr, exp_t2) if (nearest_sr and nearest_sr > current_price) else exp_t2
+        t2 = max(exp_t2, t1 * 1.01)
+        t3 = max(exp_t3, t2 * 1.01)
+        reward = t1 - current_price
     else:
         stop = max(pivot_2_price + buf, current_price * 1.01)
         risk = stop - current_price
-        exp_target = current_price * (1.0 - (exp_pct / 100.0)) if (exp_pct and exp_pct > 0) else current_price * 0.95
-        target = max(nearest_sr, exp_target) if (nearest_sr and nearest_sr < current_price) else exp_target
-        reward = current_price - target
+        exp_t2 = current_price * (1.0 - move_pct)
+        exp_t3 = current_price * (1.0 - move_pct * 1.5)
+        t1 = max(nearest_sr, exp_t2) if (nearest_sr and nearest_sr < current_price) else exp_t2
+        t2 = min(exp_t2, t1 * 0.99)
+        t3 = min(exp_t3, t2 * 0.99)
+        reward = current_price - t1
 
     rr = (reward / risk) if risk > 0 else None
-    return round(stop, 2), round(target, 2), (round(rr, 2) if rr is not None else None)
+    p1 = _prob_of_touch(current_price, t1, dte, iv_pct)
+    p2 = _prob_of_touch(current_price, t2, dte, iv_pct)
+    p3 = _prob_of_touch(current_price, t3, dte, iv_pct)
+
+    return {
+        "stop_loss": round(stop, 2),
+        "rr_ratio": round(rr, 2) if rr is not None else None,
+        "target_1": round(t1, 2), "t1_prob": f"{p1}%" if p1 is not None else "N/A",
+        "target_2": round(t2, 2), "t2_prob": f"{p2}%" if p2 is not None else "N/A",
+        "target_3": round(t3, 2), "t3_prob": f"{p3}%" if p3 is not None else "N/A",
+    }
 
 
 def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = None, p2: int | None = None) -> str:
@@ -1221,17 +1263,17 @@ def main() -> None:
         sr_lbl, nearest_sr = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
         s["sr_check"] = sr_lbl
 
-        stop_px, tgt_px, rr_val = compute_trade_levels(
+        lvl = compute_trade_levels(
             s["current_price"],
             s["pivot_2_price"],
             s["direction"],
             df_1d,
             nearest_sr,
             s["opt_info"].get("exp_pct"),
+            opt_res["dte"],
+            s["iv_pct"],
         )
-        s["stop_loss"] = stop_px
-        s["target_1"] = tgt_px
-        s["rr_ratio"] = rr_val
+        s.update(lvl)
 
         earn_str, earn_in_dte = get_earnings_info(s["ticker"], s["current_price"], opt_res["dte"])
         s["earnings_info"] = earn_str
@@ -1252,8 +1294,9 @@ def main() -> None:
     cols = [
         "score", "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "ma_confirm", "wick_confirm", "sr_check", "vol_confirm",
-        "iv_rank", "rs_vs_spy", "stop_loss", "target_1", "rr_ratio", "vol_oi_ratio",
-        "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
+        "iv_rank", "rs_vs_spy",
+        "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob", "rr_ratio",
+        "vol_oi_ratio", "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         "iv_pct", "iv_skew", "be_pct", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
@@ -1267,7 +1310,7 @@ def main() -> None:
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "ticker", "timeframe", "signal", "bos_confirm", "wick_confirm", "sr_check", "iv_rank", "rs_vs_spy", "rr_ratio", "vol_oi_ratio", "is_new"]
+                ["score", "ticker", "timeframe", "signal", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob", "rr_ratio", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
@@ -1283,8 +1326,10 @@ def main() -> None:
         for s in new_signals:
             lines.append(
                 f"[{s['score']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | R:R: {s['rr_ratio']} (SL ${s['stop_loss']} / T1 ${s['target_1']}) | "
-                f"Vol/OI: {s['vol_oi_ratio']} | Wick: {s['wick_confirm']} | S/R: {s['sr_check']} | "
+                f"IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
+                f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}) | "
+                f"T2 ${s['target_2']} ({s['t2_prob']}) | T3 ${s['target_3']} ({s['t3_prob']}) | "
+                f"R:R: {s['rr_ratio']} | Vol/OI: {s['vol_oi_ratio']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
