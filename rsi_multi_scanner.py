@@ -6,6 +6,7 @@ import smtplib
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
+from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
@@ -85,6 +86,7 @@ RISK_FREE_RATE = 0.04
 # Liquidity & Backtest guardrails
 MAX_SPREAD_PCT = 10.0
 MIN_OPEN_INTEREST = 100
+MIN_DTE_FLOOR = 10          # Prevents 4 DTE Theta traps on intraday setups
 MIN_BACKTEST_SAMPLES = 3
 HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts
 
@@ -98,18 +100,18 @@ BACKTEST_FWD_BARS = {
 }
 
 TF_TARGET_DTE = {
-    "30M": 7,
-    "1H":  17,
-    "2H":  25,
+    "30M": 14,
+    "1H":  21,
+    "2H":  28,
     "4H":  38,
     "1D":  52,
     "1W":  120,
 }
 
 TF_DTE_LABEL = {
-    "30M": "5-10 DTE",
-    "1H":  "14-21 DTE",
-    "2H":  "21-30 DTE",
+    "30M": "10-18 DTE",
+    "1H":  "14-28 DTE",
+    "2H":  "21-35 DTE",
     "4H":  "30-45 DTE",
     "1D":  "45-60 DTE",
     "1W":  "90-180 DTE",
@@ -132,6 +134,7 @@ _earnings_date_cache: dict[str, date | None] = {}
 _earnings_info_cache: dict[tuple[str, int], tuple[str, bool]] = {}
 _sector_trend_cache: dict[str, str] = {}
 _daily_df_cache: dict[str, pd.DataFrame] = {}
+_spy_ret_20d: float | None = None
 
 
 def _norm_cdf(x: float) -> float:
@@ -164,6 +167,20 @@ def _fmt_greeks(g: dict[str, float]) -> str:
     return f"Δ {g['delta']:.2f} / Θ {g['theta']:+.2f} / ν {g['vega']:.2f}"
 
 
+def get_quote_status() -> str:
+    """Flags whether US equity options quotes are LIVE, AFTER-HOURS, or WEEKEND STALE."""
+    try:
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        return "UNKNOWN"
+    if now_et.weekday() >= 5:
+        return "WEEKEND STALE"
+    minutes = now_et.hour * 60 + now_et.minute
+    if 9 * 60 + 30 <= minutes <= 16 * 60:
+        return "LIVE"
+    return "AFTER-HOURS"
+
+
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.clip(lower=0)
@@ -172,6 +189,17 @@ def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, pd.NA)
     return 100 - (100 / (1 + rs))
+
+
+def calc_atr(df: pd.DataFrame, period: int = 14) -> float:
+    if df is None or len(df) < period + 2:
+        return 0.0
+    h = df["High"]
+    l = df["Low"]
+    prev_c = df["Close"].shift(1)
+    tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    val = tr.rolling(period).mean().iloc[-1]
+    return float(val) if pd.notna(val) else 0.0
 
 
 def find_pivots(values: pd.Series, left: int, right: int, mode: str) -> list[int]:
@@ -201,10 +229,51 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be_pct: float | None = None) -> str:
-    """Checks nearest daily pivot S/R, unfilled gaps, and round psychological numbers."""
+def get_iv_rank_proxy(df_1d: pd.DataFrame | None, current_iv_pct: float | None) -> tuple[float | None, str]:
+    """Ranks current ATM IV (%) against the ticker's 52-week HV20 min/max range."""
+    if df_1d is None or df_1d.empty or len(df_1d) < 60 or current_iv_pct is None or current_iv_pct <= 0:
+        return None, "N/A"
+    close = df_1d["Close"].tail(260)
+    log_ret = close.pct_change().apply(lambda x: math.log1p(x) if pd.notna(x) and x > -1 else float("nan"))
+    hv20 = log_ret.rolling(20).std() * math.sqrt(252) * 100.0
+    hv20 = hv20.dropna()
+    if hv20.empty:
+        return None, "N/A"
+    hv_min, hv_max = float(hv20.min()), float(hv20.max())
+    if hv_max <= hv_min:
+        return None, "N/A"
+    ivr = ((current_iv_pct - hv_min) / (hv_max - hv_min)) * 100.0
+    ivr = max(0.0, min(100.0, ivr))
+    if ivr < 30.0:
+        lbl = f"{ivr:.0f} (CHEAP - Long Opt)"
+    elif ivr >= 70.0:
+        lbl = f"{ivr:.0f} (RICH - Spread/Wait)"
+    else:
+        lbl = f"{ivr:.0f} (MID)"
+    return round(ivr, 1), lbl
+
+
+def get_rs_vs_spy(df_1d: pd.DataFrame | None, direction: str) -> tuple[float | None, str]:
+    """20-day Relative Strength vs. SPY."""
+    global _spy_ret_20d
+    if df_1d is None or df_1d.empty or len(df_1d) < 22 or _spy_ret_20d is None:
+        return None, "N/A"
+    c = df_1d["Close"]
+    stk_ret = ((float(c.iloc[-1]) - float(c.iloc[-21])) / float(c.iloc[-21])) * 100.0
+    rs = stk_ret - _spy_ret_20d
+    if direction == "bull":
+        tag = "Leader" if rs >= 1.5 else ("Lagging" if rs <= -1.5 else "Inline")
+    else:
+        tag = "Weak" if rs <= -1.5 else ("Strong" if rs >= 1.5 else "Inline")
+    return round(rs, 1), f"{rs:+.1f}% ({tag})"
+
+
+def get_sr_context(
+    df_1d: pd.DataFrame | None, current_price: float, direction: str, be_pct: float | None = None
+) -> tuple[str, float | None]:
+    """Returns (sr_check_label, nearest_obstacle_price)."""
     if df_1d is None or df_1d.empty or len(df_1d) < 30 or current_price <= 0:
-        return "N/A"
+        return "N/A", None
 
     recent = df_1d.tail(180).copy()
     highs = find_pivots(recent["High"], left=4, right=4, mode="high")
@@ -238,23 +307,54 @@ def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be
         levels.append((rnd, "Round"))
         candidates = [(p, lbl) for p, lbl in levels if p > current_price * 1.003]
         if not candidates:
-            return "CLEAR (Blue Sky)"
+            return "CLEAR (Blue Sky)", None
         nearest_p, nearest_lbl = min(candidates, key=lambda x: x[0])
         dist_pct = ((nearest_p - current_price) / current_price) * 100.0
         wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
         flag = "WALL! " if wall else "CLEAR "
-        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)"
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)", nearest_p
     else:
         rnd = math.floor((current_price - 0.01) / step) * step
         levels.append((rnd, "Round"))
         candidates = [(p, lbl) for p, lbl in levels if p < current_price * 0.997]
         if not candidates:
-            return "CLEAR (No Floor)"
+            return "CLEAR (No Floor)", None
         nearest_p, nearest_lbl = max(candidates, key=lambda x: x[0])
         dist_pct = ((current_price - nearest_p) / current_price) * 100.0
         wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
         flag = "WALL! " if wall else "CLEAR "
-        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)"
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)", nearest_p
+
+
+def compute_trade_levels(
+    current_price: float,
+    pivot_2_price: float,
+    direction: str,
+    df_1d: pd.DataFrame | None,
+    nearest_sr: float | None,
+    exp_pct: float | None,
+) -> tuple[float | None, float | None, float | None]:
+    """Computes (stop_loss, target_1, rr_ratio)."""
+    if current_price <= 0:
+        return None, None, None
+    atr = calc_atr(df_1d, 14)
+    buf = 0.5 * atr if atr > 0 else current_price * 0.01
+
+    if direction == "bull":
+        stop = min(pivot_2_price - buf, current_price * 0.99)
+        risk = current_price - stop
+        exp_target = current_price * (1.0 + (exp_pct / 100.0)) if (exp_pct and exp_pct > 0) else current_price * 1.05
+        target = min(nearest_sr, exp_target) if (nearest_sr and nearest_sr > current_price) else exp_target
+        reward = target - current_price
+    else:
+        stop = max(pivot_2_price + buf, current_price * 1.01)
+        risk = stop - current_price
+        exp_target = current_price * (1.0 - (exp_pct / 100.0)) if (exp_pct and exp_pct > 0) else current_price * 0.95
+        target = max(nearest_sr, exp_target) if (nearest_sr and nearest_sr < current_price) else exp_target
+        reward = current_price - target
+
+    rr = (reward / risk) if risk > 0 else None
+    return round(stop, 2), round(target, 2), (round(rr, 2) if rr is not None else None)
 
 
 def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = None, p2: int | None = None) -> str:
@@ -280,7 +380,6 @@ def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = N
         upper_wick = h - max(o, c)
         return upper_wick >= max(body * 2.0, rng * 0.5) and c <= (h - rng * 0.55)
 
-    # 1. Check Pivot 2 bar for a liquidity sweep + rejection wick
     if p1 is not None and p2 is not None and 0 <= p1 < len(df) and 0 <= p2 < len(df):
         r1 = df.iloc[p1]
         r2 = df.iloc[p2]
@@ -297,7 +396,6 @@ def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = N
             if _is_shooting_star(r2):
                 return "P2 STAR (Yes)"
 
-    # 2. Check last closed bar for Hammer / Shooting Star / Engulfing
     curr = df.iloc[-1]
     prev = df.iloc[-2]
     o, c = float(curr["Open"]), float(curr["Close"])
@@ -318,12 +416,15 @@ def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = N
 
 
 def get_market_trend() -> str:
+    global _spy_ret_20d
     try:
-        df_spy = yf.download("SPY", period="2mo", interval="1d", progress=False, auto_adjust=False)
+        df_spy = yf.download("SPY", period="3mo", interval="1d", progress=False, auto_adjust=False)
         if df_spy.empty or len(df_spy) < MA_SLOW + 1:
             return "UNKNOWN"
         df_spy = normalize_df(df_spy)
         close = df_spy["Close"]
+        if len(close) >= 21:
+            _spy_ret_20d = ((float(close.iloc[-1]) - float(close.iloc[-21])) / float(close.iloc[-21])) * 100.0
         ma5 = float(close.rolling(MA_FAST).mean().iloc[-1])
         ma9 = float(close.rolling(MA_SLOW).mean().iloc[-1])
         px = float(close.iloc[-1])
@@ -598,19 +699,23 @@ def get_options_projection(ticker: str, current_price: float, direction: str) ->
         return empty
 
 
-def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int) -> tuple[str, int]:
+def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int, min_dte: int = MIN_DTE_FLOOR) -> tuple[str, int]:
     today = datetime.now(timezone.utc).date()
-    best_exp = expiries[0]
-    best_dte = max(0, (datetime.strptime(best_exp, "%Y-%m-%d").date() - today).days)
-    best_diff = abs(best_dte - target_dte)
-    for exp in expiries[1:]:
+    eligible = []
+    for exp in expiries:
         dte = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
-        if dte < 1:
-            continue
-        diff = abs(dte - target_dte)
-        if diff < best_diff:
-            best_diff, best_exp, best_dte = diff, exp, dte
-    return best_exp, best_dte
+        if dte >= min_dte:
+            eligible.append((exp, dte, abs(dte - target_dte)))
+    if not eligible:
+        for exp in expiries:
+            dte = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
+            if dte >= 1:
+                eligible.append((exp, dte, abs(dte - target_dte)))
+    if not eligible:
+        best_exp = expiries[0]
+        return best_exp, max(0, (datetime.strptime(best_exp, "%Y-%m-%d").date() - today).days)
+    eligible.sort(key=lambda x: x[2])
+    return eligible[0][0], eligible[0][1]
 
 
 def _edge_check_label(be_pct: float | None, exp_pct: float | None) -> str:
@@ -633,6 +738,7 @@ def suggest_option_play(
     ma_confirm: str,
     opt_info: dict,
     confluence_count: int = 1,
+    iv_rank: float | None = None,
 ) -> dict:
     target_dte = TF_TARGET_DTE.get(timeframe, 38)
     base = {
@@ -640,6 +746,7 @@ def suggest_option_play(
         "dte": target_dte,
         "be_pct": None,
         "oi": None,
+        "vol_oi_ratio": "N/A",
         "spread_pct": None,
         "delta": None,
         "theta": None,
@@ -658,7 +765,7 @@ def suggest_option_play(
     opt_char = "C" if is_bull else "P"
     opt_type = "call" if is_bull else "put"
     dte_label = TF_DTE_LABEL.get(timeframe, "30-45 DTE")
-    expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte)
+    expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte, min_dte=MIN_DTE_FLOOR)
     base["dte"] = actual_dte
     T = max(actual_dte, 1) / 365.0
     iv = opt_info["iv_pct"]
@@ -677,6 +784,12 @@ def suggest_option_play(
 
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
+
+    def _vol_oi_label(vol_val: int, oi_val: int) -> str:
+        ratio = vol_val / max(oi_val, 1)
+        if ratio >= 1.5 and vol_val >= 500:
+            return f"{ratio:.2f}x (UNUSUAL FLOW!)"
+        return f"{ratio:.2f}x"
 
     def populate_single(row: pd.Series, prefix: str, suffix: str = "") -> dict:
         strike = float(row["strike"])
@@ -699,6 +812,7 @@ def suggest_option_play(
             ),
             "be_pct": round(be_pct, 2),
             "oi": oi_val,
+            "vol_oi_ratio": _vol_oi_label(vol_val, oi_val),
             "spread_pct": round(sprd_pct, 1) if sprd_pct is not None else None,
             "delta": round(g["delta"], 2),
             "theta": round(g["theta"], 2),
@@ -741,6 +855,7 @@ def suggest_option_play(
 
         l_oi = int(0 if pd.isna(long_row.get("openInterest", 0)) else long_row.get("openInterest", 0))
         s_oi = int(0 if pd.isna(short_row.get("openInterest", 0)) else short_row.get("openInterest", 0))
+        l_vol = int(0 if pd.isna(long_row.get("volume", 0)) else long_row.get("volume", 0))
         min_oi = min(l_oi, s_oi)
         oi_flag = " [Low OI!]" if min_oi < MIN_OPEN_INTEREST else ""
 
@@ -760,6 +875,7 @@ def suggest_option_play(
             ),
             "be_pct": round(be_pct, 2),
             "oi": min_oi,
+            "vol_oi_ratio": _vol_oi_label(l_vol, max(l_oi, 1)),
             "spread_pct": round(worst_sprd, 1) if worst_sprd is not None else None,
             "delta": round(net_g["delta"], 2),
             "theta": round(net_g["theta"], 2),
@@ -768,11 +884,15 @@ def suggest_option_play(
         })
         return base
 
+    # Respect IV Rank when available to avoid overpaying for straight calls/puts
+    if iv_rank is not None and iv_rank >= 70.0:
+        return debit_spread_result(note_suffix=" [Rich IVR]")
+
     if iv is None or iv < 20.0:
         idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
         return populate_single(df_opt.iloc[idx], f"{prefix}Buy ", conv)
     if iv < 40.0:
-        if aligned:
+        if aligned or (iv_rank is not None and iv_rank < 30.0):
             idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
             return populate_single(df_opt.iloc[idx], f"{prefix}Buy ", conv)
         return debit_spread_result()
@@ -791,8 +911,6 @@ def compute_score(s: dict) -> int:
         score += 10
     if s.get("confluence_count", 1) >= 2:
         score += 5
-
-    # Wick / sweep rejection bonus (capped at +5)
     if "(Yes)" in s.get("wick_confirm", ""):
         score += 5
 
@@ -806,6 +924,22 @@ def compute_score(s: dict) -> int:
             score += 8
         elif (is_bull and skew <= 3.0) or (not is_bull and skew >= 0):
             score += 4
+
+    # IV Rank bonus / penalty
+    ivr_str = s.get("iv_rank", "")
+    if "CHEAP" in ivr_str:
+        score += 5
+    elif "RICH" in ivr_str:
+        score -= 5
+
+    # Unusual Vol/OI flow bonus
+    if "UNUSUAL FLOW!" in s.get("vol_oi_ratio", ""):
+        score += 4
+
+    # Relative Strength vs. SPY bonus
+    rs_str = s.get("rs_vs_spy", "")
+    if (is_bull and "Leader" in rs_str) or ((not is_bull) and "Weak" in rs_str):
+        score += 5
 
     mkt_dir = "BULLISH" if is_bull else "BEARISH"
     if mkt_dir in s.get("mkt_trend", ""):
@@ -832,12 +966,19 @@ def compute_score(s: dict) -> int:
     elif s.get("edge_check") == "Fair":
         score += 2
 
+    # Risk / Reward bonus / penalty
+    rr = s.get("rr_ratio")
+    if rr is not None:
+        if rr >= 2.0:
+            score += 5
+        elif rr < 1.0:
+            score -= 5
+
     bt = s.get("hist_win_rate", "")
     m = re.search(r"(\d+)%\s*Win", bt)
     if m and int(m.group(1)) >= 65:
         score += 3
 
-    # Penalty if major S/R, unfilled gap, or round number sits closer than breakeven
     if s.get("sr_check", "").startswith("WALL!"):
         score -= 10
 
@@ -1006,7 +1147,8 @@ def main() -> None:
     new_signals = []
 
     mkt_trend = get_market_trend()
-    print(f"Market Trend: {mkt_trend}\n")
+    quote_status = get_quote_status()
+    print(f"Market Trend: {mkt_trend} | Quote Status: {quote_status}\n")
 
     for ticker in TICKERS:
         try:
@@ -1035,6 +1177,13 @@ def main() -> None:
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     filtered_signals = []
     for s in all_signals:
+        df_1d = _daily_df_cache.get(s["ticker"])
+        ivr_num, ivr_lbl = get_iv_rank_proxy(df_1d, s["iv_pct"])
+        s["iv_rank"] = ivr_lbl
+
+        _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
+        s["rs_vs_spy"] = rs_lbl
+
         opt_res = suggest_option_play(
             ticker=s["ticker"],
             current_price=s["current_price"],
@@ -1044,10 +1193,12 @@ def main() -> None:
             ma_confirm=s["ma_confirm"],
             opt_info=s["opt_info"],
             confluence_count=s.get("confluence_count", 1),
+            iv_rank=ivr_num,
         )
         s["best_option_play"] = opt_res["play_text"]
         s["be_pct"] = opt_res["be_pct"]
         s["oi"] = opt_res["oi"]
+        s["vol_oi_ratio"] = opt_res["vol_oi_ratio"]
         s["spread_pct"] = opt_res["spread_pct"]
         s["delta"] = opt_res["delta"]
         s["theta"] = opt_res["theta"]
@@ -1057,18 +1208,27 @@ def main() -> None:
         if HIDE_ILLIQUID_PLAYS and ("Wide Sprd!" in s["best_option_play"] or "Low OI!" in s["best_option_play"]):
             continue
 
-        s["sr_check"] = get_sr_context(
-            _daily_df_cache.get(s["ticker"]),
+        sr_lbl, nearest_sr = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
+        s["sr_check"] = sr_lbl
+
+        stop_px, tgt_px, rr_val = compute_trade_levels(
             s["current_price"],
+            s["pivot_2_price"],
             s["direction"],
-            s["be_pct"],
+            df_1d,
+            nearest_sr,
+            s["opt_info"].get("exp_pct"),
         )
+        s["stop_loss"] = stop_px
+        s["target_1"] = tgt_px
+        s["rr_ratio"] = rr_val
 
         earn_str, earn_in_dte = get_earnings_info(s["ticker"], s["current_price"], opt_res["dte"])
         s["earnings_info"] = earn_str
         s["earn_in_dte"] = earn_in_dte
         s["mkt_trend"] = mkt_trend
         s["sector_trend"] = get_sector_trend(s["ticker"])
+        s["quote_status"] = quote_status
         s["score"] = compute_score(s)
         s["scanned_at"] = now_utc
 
@@ -1082,11 +1242,12 @@ def main() -> None:
     cols = [
         "score", "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "ma_confirm", "wick_confirm", "sr_check", "vol_confirm",
+        "iv_rank", "rs_vs_spy", "stop_loss", "target_1", "rr_ratio", "vol_oi_ratio",
         "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         "iv_pct", "iv_skew", "be_pct", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
-        "scanned_at", "is_new",
+        "quote_status", "scanned_at", "is_new",
     ]
     if filtered_signals:
         df_out = pd.DataFrame(filtered_signals).sort_values(
@@ -1096,7 +1257,7 @@ def main() -> None:
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "ticker", "timeframe", "signal", "bos_confirm", "wick_confirm", "sr_check", "edge_check", "oi", "spread_pct", "age_label", "is_new"]
+                ["score", "ticker", "timeframe", "signal", "bos_confirm", "wick_confirm", "sr_check", "iv_rank", "rs_vs_spy", "rr_ratio", "vol_oi_ratio", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
@@ -1106,18 +1267,18 @@ def main() -> None:
     if new_signals:
         new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
         lines = [
-            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, S/R + Sweep/Wick Enabled",
+            f"RSI Multi-TF Scanner v3 ({now_utc}) — Quote Status: {quote_status}",
             f"Market Trend: {mkt_trend}\n",
         ]
         for s in new_signals:
             lines.append(
                 f"[{s['score']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"Wick: {s['wick_confirm']} | S/R: {s['sr_check']} | "
-                f"Edge: {s['edge_check']} | Earn: {s['earnings_info']} | "
+                f"IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | R:R: {s['rr_ratio']} (SL ${s['stop_loss']} / T1 ${s['target_1']}) | "
+                f"Vol/OI: {s['vol_oi_ratio']} | Wick: {s['wick_confirm']} | S/R: {s['sr_check']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
-            subject=f"RSI v2 Alert: {len(new_signals)} New Liquid Setup(s) (Top Score {new_signals[0]['score']})",
+            subject=f"RSI v3 Alert: {len(new_signals)} New Liquid Setup(s) (Top Score {new_signals[0]['score']})",
             body="\n".join(lines),
         )
         save_seen(seen)
