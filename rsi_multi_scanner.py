@@ -40,6 +40,18 @@ MA_SLOW = 9
 MAX_DAYS_AFTER_P2 = 10.0   # For 15M, 30M, 1H, 2H, 4H, 1D
 MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 
+# How many bars forward to measure each historical divergence's outcome
+BACKTEST_FWD_BARS = {
+    "15M": 16,  # ~4 hours forward
+    "30M": 12,  # ~6 hours forward
+    "45M": 12,  # ~9 hours forward
+    "1H":  12,  # ~12 trading hours forward
+    "2H":  10,  # ~2-3 trading days forward
+    "4H":  10,  # ~5 trading days forward
+    "1D":  10,  # ~2 weeks forward
+    "1W":  8,   # ~2 months forward
+}
+
 # Target Days To Expiration (DTE) mapped to each timeframe
 TF_TARGET_DTE = {
     "15M": 5,
@@ -401,6 +413,53 @@ def suggest_option_play(
     return f"High IV ({iv:.0f}%): Shares or {debit_spread_text()}"
 
 
+def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str:
+    """Backtests past RSI divergences on the same ticker/timeframe and returns Win %, Avg Move %, and sample size."""
+    if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 20:
+        return "N/A (Low Data)"
+
+    fwd_bars = BACKTEST_FWD_BARS.get(timeframe, 10)
+    df_bt = df.copy()
+    df_bt["RSI"] = wilder_rsi(df_bt["Close"], RSI_PERIOD)
+    df_bt = df_bt.dropna(subset=["RSI"]).reset_index(drop=True)
+
+    mode = "high" if direction == "bear" else "low"
+    col = "High" if direction == "bear" else "Low"
+    pivots = find_pivots(df_bt[col], PIVOT_LEFT, PIVOT_RIGHT, mode=mode)
+
+    moves = []
+    max_entry_idx = len(df_bt) - 1 - fwd_bars
+    for i in range(1, len(pivots)):
+        p1, p2 = pivots[i - 1], pivots[i]
+        entry_idx = p2 + PIVOT_RIGHT  # Enter only after Pivot 2 is confirmed
+        if (p2 - p1 > LOOKBACK_BARS) or (entry_idx > max_entry_idx):
+            continue
+
+        price1, price2 = float(df_bt.loc[p1, col]), float(df_bt.loc[p2, col])
+        rsi1, rsi2 = float(df_bt.loc[p1, "RSI"]), float(df_bt.loc[p2, "RSI"])
+
+        if direction == "bear":
+            is_div = (price2 > price1) and ((rsi1 - rsi2) >= MIN_RSI_GAP) and (rsi1 >= OVERBOUGHT_RSI)
+        else:
+            is_div = (price2 < price1) and ((rsi2 - rsi1) >= MIN_RSI_GAP) and (rsi1 <= OVERSOLD_RSI)
+
+        if is_div:
+            entry_price = float(df_bt.loc[entry_idx, "Close"])
+            exit_price = float(df_bt.loc[entry_idx + fwd_bars, "Close"])
+            if entry_price > 0:
+                raw_pct = ((exit_price - entry_price) / entry_price) * 100.0
+                signed_pct = -raw_pct if direction == "bear" else raw_pct
+                moves.append(signed_pct)
+
+    if not moves:
+        return "N/A (n=0)"
+
+    wins = sum(1 for m in moves if m > 0)
+    win_rate = (wins / len(moves)) * 100.0
+    avg_move = sum(moves) / len(moves)
+    return f"{win_rate:.0f}% Win (n={len(moves)}, Avg {avg_move:+.1f}%)"
+
+
 def format_age_label(days_ago: float, timeframe: str) -> str:
     """Shows weeks ago for 1W and days ago for all other timeframes."""
     if timeframe == "1W":
@@ -454,6 +513,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bear"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                     "options_flow": get_options_projection(ticker, current_price, "bear"),
+                    "hist_win_rate": backtest_divergence(df, timeframe, "bear"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bear"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -496,6 +556,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, "bull"),
                     "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                     "options_flow": get_options_projection(ticker, current_price, "bull"),
+                    "hist_win_rate": backtest_divergence(df, timeframe, "bull"),
                     "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, "bull"),
                     "pct_from_p2": f"{pct_from_p2:+.2f}%",
                     "pivot_1_time": str(df.loc[p1, time_col])[:16],
@@ -624,7 +685,7 @@ def main() -> None:
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "vol_confirm", "options_flow", "best_option_play",
-        "ma_confirm", "pct_from_p2",
+        "hist_win_rate", "ma_confirm", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
         "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
@@ -637,7 +698,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "best_option_play", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "best_option_play", "hist_win_rate", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -652,7 +713,7 @@ def main() -> None:
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
                 f"Opts: {s['options_flow']} | Play: {s['best_option_play']} | "
-                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"Hist: {s['hist_win_rate']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['age_label']})"
             )
