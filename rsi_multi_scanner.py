@@ -84,14 +84,23 @@ MAX_WEEKS_AFTER_P2 = 10.0
 
 RISK_FREE_RATE = 0.04
 
-# Liquidity, Rate-Limit & Backtest guardrails
+# Liquidity, Quote-Sanity, Rate-Limit & Backtest guardrails
 MAX_SPREAD_PCT = 10.0
 MIN_OPEN_INTEREST = 100
-MIN_DTE_FLOOR = 10          # Prevents 4 DTE Theta traps on intraday setups
-MIN_BACKTEST_SAMPLES = 3
-HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts
-REQUEST_SLEEP_SEC = 0.35    # Throttle guard between tickers
-RETRY_SLEEP_SEC = 2.0       # Wait before retrying a failed/empty options call
+MIN_OPTION_MID = 0.05          # Blocks $0.02 stub spreads / penny quotes
+INTRINSIC_TOL = 0.02           # Rejects quotes below intrinsic value (minus 2c rounding)
+WALL_MAX_PCT_FROM_SPOT = 0.15  # Restricts call/put walls & flow to +/-15% of spot
+MAX_SKEW_LEG_SPREAD_PCT = 50.0 # Rejects stale IV skew & poisoned ATM straddles
+MIN_IV_PCT = 1.0
+MAX_IV_PCT = 400.0
+MIN_DTE_FLOOR = 21             # Protects against heavy <21 DTE theta bleed
+MIN_EARN_BUFFER_DAYS = 7       # Flags expiries <= 7d before earnings as [TIGHT!]
+MIN_BACKTEST_SAMPLES = 10      # Suppresses misleading win % when n < 10
+MIN_IV_LOG_DAYS = 20           # Min logged days before reporting true IV percentile
+HIDE_ILLIQUID_PLAYS = True     # Drops Wide Sprd / Low OI / Bad Quote / Stub rows
+FETCH_SHORT_INTEREST = True    # Fetches .info shortPercentOfFloat only for active signal tickers
+REQUEST_SLEEP_SEC = 0.35       # Throttle guard between tickers
+RETRY_SLEEP_SEC = 2.0          # Wait before retrying a failed/empty options call
 
 BACKTEST_FWD_BARS = {
     "30M": 12,
@@ -103,21 +112,21 @@ BACKTEST_FWD_BARS = {
 }
 
 TF_TARGET_DTE = {
-    "30M": 14,
-    "1H":  21,
-    "2H":  28,
+    "30M": 28,
+    "1H":  30,
+    "2H":  35,
     "4H":  38,
-    "1D":  52,
-    "1W":  120,
+    "1D":  50,
+    "1W":  110,
 }
 
 TF_DTE_LABEL = {
-    "30M": "10-18 DTE",
-    "1H":  "14-28 DTE",
-    "2H":  "21-35 DTE",
+    "30M": "21-35 DTE",
+    "1H":  "21-38 DTE",
+    "2H":  "28-42 DTE",
     "4H":  "30-45 DTE",
-    "1D":  "45-60 DTE",
-    "1W":  "90-180 DTE",
+    "1D":  "42-60 DTE",
+    "1W":  "90-150 DTE",
 }
 
 NO_EARNINGS_TICKERS = {
@@ -128,16 +137,19 @@ NO_EARNINGS_TICKERS = {
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
+IV_LOG_FILE = "iv_log.csv"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
 
-_options_cache: dict[str, dict] = {}
+_flow_cache: dict[tuple[str, str], dict] = {}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
-_earnings_date_cache: dict[str, date | None] = {}
-_earnings_info_cache: dict[tuple[str, int], tuple[str, bool]] = {}
+_calendar_cache: dict[str, dict[str, date | None]] = {}
+_earnings_info_cache: dict[tuple[str, int], dict] = {}
 _sector_trend_cache: dict[str, str] = {}
 _daily_df_cache: dict[str, pd.DataFrame] = {}
+_short_interest_cache: dict[str, float | None] = {}
 _spy_ret_20d: float | None = None
+_iv_log_df: pd.DataFrame | None = None
 
 
 def _norm_cdf(x: float) -> float:
@@ -146,6 +158,10 @@ def _norm_cdf(x: float) -> float:
 
 def _norm_pdf(x: float) -> float:
     return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def _clean_zero(val: float, eps: float = 1e-6) -> float:
+    return 0.0 if abs(val) < eps else val
 
 
 def bs_greeks(S: float, K: float, T: float, iv: float, opt_type: str = "call", r: float = RISK_FREE_RATE) -> dict[str, float]:
@@ -163,25 +179,34 @@ def bs_greeks(S: float, K: float, T: float, iv: float, opt_type: str = "call", r
     else:
         delta = _norm_cdf(d1) - 1.0
         theta = (-(S * pdf_d1 * iv) / (2.0 * sqrt_t) + r * K * math.exp(-r * T) * _norm_cdf(-d2)) / 365.0
-    return {"delta": delta, "gamma": gamma, "theta": theta, "vega": vega}
+    return {
+        "delta": _clean_zero(delta, 1e-5),
+        "gamma": _clean_zero(gamma, 1e-6),
+        "theta": _clean_zero(theta, 1e-5),
+        "vega": _clean_zero(vega, 1e-5),
+    }
 
 
 def _fmt_greeks(g: dict[str, float]) -> str:
-    return f"Δ {g['delta']:.2f} / Θ {g['theta']:+.2f} / ν {g['vega']:.2f}"
+    th = _clean_zero(g["theta"], 0.0005)
+    v = _clean_zero(g["vega"], 0.0005)
+    d = _clean_zero(g["delta"], 0.005)
+    th_fmt = f"{th:+.3f}" if abs(th) < 0.01 else f"{th:+.2f}"
+    return f"Δ {d:.2f} / Γ {g['gamma']:.3f} / Θ {th_fmt} / ν {v:.2f}"
 
 
-def get_quote_status() -> str:
-    """Flags whether US equity options quotes are LIVE, AFTER-HOURS, or WEEKEND STALE."""
+def get_quote_status() -> tuple[str, bool]:
+    """Returns (quote_status_label, market_open_bool) in US/Eastern."""
     try:
         now_et = datetime.now(ZoneInfo("America/New_York"))
     except Exception:
-        return "UNKNOWN"
+        return "UNKNOWN", False
     if now_et.weekday() >= 5:
-        return "WEEKEND STALE"
+        return "WEEKEND STALE", False
     minutes = now_et.hour * 60 + now_et.minute
-    if 9 * 60 + 30 <= minutes <= 16 * 60:
-        return "LIVE"
-    return "AFTER-HOURS"
+    if 9 * 60 + 30 <= minutes < 16 * 60:
+        return "LIVE", True
+    return "AFTER-HOURS", False
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -194,7 +219,7 @@ def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
-def calc_atr(df: pd.DataFrame, period: int = 14) -> float:
+def calc_atr(df: pd.DataFrame | None, period: int = 14) -> float:
     if df is None or len(df) < period + 2:
         return 0.0
     h = df["High"]
@@ -232,28 +257,109 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def get_iv_rank_proxy(df_1d: pd.DataFrame | None, current_iv_pct: float | None) -> tuple[float | None, str]:
-    """Ranks current ATM IV (%) against the ticker's 52-week HV20 min/max range."""
-    if df_1d is None or df_1d.empty or len(df_1d) < 60 or current_iv_pct is None or current_iv_pct <= 0:
-        return None, "N/A"
+def _load_iv_log() -> pd.DataFrame:
+    global _iv_log_df
+    if _iv_log_df is not None:
+        return _iv_log_df
+    if os.path.exists(IV_LOG_FILE):
+        try:
+            df = pd.read_csv(IV_LOG_FILE)
+            if {"date", "ticker", "iv_pct"}.issubset(df.columns):
+                _iv_log_df = df[["date", "ticker", "iv_pct"]].copy()
+                return _iv_log_df
+        except Exception:
+            pass
+    _iv_log_df = pd.DataFrame(columns=["date", "ticker", "iv_pct"])
+    return _iv_log_df
+
+
+def _append_iv_log(new_entries: dict[str, float]) -> None:
+    if not new_entries:
+        return
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    df_log = _load_iv_log()
+    existing_today = set(df_log.loc[df_log["date"] == today_str, "ticker"].astype(str))
+    rows = [
+        {"date": today_str, "ticker": t, "iv_pct": round(iv, 2)}
+        for t, iv in new_entries.items()
+        if t not in existing_today and iv and MIN_IV_PCT <= iv <= MAX_IV_PCT
+    ]
+    if not rows:
+        return
+    df_updated = pd.concat([df_log, pd.DataFrame(rows)], ignore_index=True)
+    df_updated = df_updated.drop_duplicates(subset=["date", "ticker"], keep="last").sort_values(["date", "ticker"])
+    df_updated.to_csv(IV_LOG_FILE, index=False)
+
+
+def _get_hist_iv_percentile(ticker: str, current_iv_pct: float | None) -> float | None:
+    if current_iv_pct is None or not (MIN_IV_PCT <= current_iv_pct <= MAX_IV_PCT):
+        return None
+    df_log = _load_iv_log()
+    sub = df_log.loc[df_log["ticker"] == ticker, "iv_pct"].dropna()
+    if len(sub) < MIN_IV_LOG_DAYS:
+        return None
+    return round(float((sub <= current_iv_pct).mean() * 100.0), 1)
+
+
+def get_vol_metrics(df_1d: pd.DataFrame | None, current_iv_pct: float | None) -> dict:
+    """Computes HV30, IV/HV ratio, HV30 1y percentile rank, and IV-vs-HV20 range proxy."""
+    out = {
+        "hv_30": None,
+        "iv_hv_ratio": None,
+        "hv_rank_1y": None,
+        "iv_rank_num": None,
+        "iv_rank": "N/A",
+    }
+    if df_1d is None or df_1d.empty or len(df_1d) < 35:
+        return out
+
     close = df_1d["Close"].tail(260)
     log_ret = close.pct_change().apply(lambda x: math.log1p(x) if pd.notna(x) and x > -1 else float("nan"))
-    hv20 = log_ret.rolling(20).std() * math.sqrt(252) * 100.0
-    hv20 = hv20.dropna()
-    if hv20.empty:
-        return None, "N/A"
-    hv_min, hv_max = float(hv20.min()), float(hv20.max())
-    if hv_max <= hv_min:
-        return None, "N/A"
-    ivr = ((current_iv_pct - hv_min) / (hv_max - hv_min)) * 100.0
-    ivr = max(0.0, min(100.0, ivr))
-    if ivr < 30.0:
-        lbl = f"{ivr:.0f} (CHEAP - Long Opt)"
-    elif ivr >= 70.0:
-        lbl = f"{ivr:.0f} (RICH - Spread/Wait)"
-    else:
-        lbl = f"{ivr:.0f} (MID)"
-    return round(ivr, 1), lbl
+
+    hv30_s = (log_ret.rolling(30).std() * math.sqrt(252) * 100.0).dropna()
+    if not hv30_s.empty:
+        hv30 = float(hv30_s.iloc[-1])
+        out["hv_30"] = round(hv30, 1)
+        if len(hv30_s) >= 60:
+            out["hv_rank_1y"] = round(float((hv30_s <= hv30).mean() * 100.0), 1)
+        if current_iv_pct is not None and current_iv_pct > 0 and hv30 > 0:
+            out["iv_hv_ratio"] = round(current_iv_pct / hv30, 2)
+
+    if len(df_1d) >= 60 and current_iv_pct is not None and current_iv_pct > 0:
+        hv20 = (log_ret.rolling(20).std() * math.sqrt(252) * 100.0).dropna()
+        if not hv20.empty:
+            hv_min, hv_max = float(hv20.min()), float(hv20.max())
+            if hv_max > hv_min:
+                ivr = max(0.0, min(100.0, ((current_iv_pct - hv_min) / (hv_max - hv_min)) * 100.0))
+                if ivr < 30.0:
+                    lbl = f"{ivr:.0f} (CHEAP - Long Opt)"
+                elif ivr >= 70.0:
+                    lbl = f"{ivr:.0f} (RICH - Spread/Wait)"
+                else:
+                    lbl = f"{ivr:.0f} (MID)"
+                out["iv_rank_num"] = round(ivr, 1)
+                out["iv_rank"] = lbl
+    return out
+
+
+def get_daily_context(df_1d: pd.DataFrame | None, current_price: float) -> dict:
+    """Computes ATR14%, distance from 50MA & 200MA (zero extra HTTP calls)."""
+    out = {"atr_14_pct": None, "ma50_pct": None, "ma200_pct": None}
+    if df_1d is None or df_1d.empty or current_price <= 0:
+        return out
+    atr = calc_atr(df_1d, 14)
+    if atr > 0:
+        out["atr_14_pct"] = round((atr / current_price) * 100.0, 2)
+    c = df_1d["Close"]
+    if len(c) >= 50:
+        ma50 = float(c.rolling(50).mean().iloc[-1])
+        if ma50 > 0:
+            out["ma50_pct"] = round(((current_price - ma50) / ma50) * 100.0, 2)
+    if len(c) >= 200:
+        ma200 = float(c.rolling(200).mean().iloc[-1])
+        if ma200 > 0:
+            out["ma200_pct"] = round(((current_price - ma200) / ma200) * 100.0, 2)
+    return out
 
 
 def get_rs_vs_spy(df_1d: pd.DataFrame | None, direction: str) -> tuple[float | None, str]:
@@ -273,19 +379,16 @@ def get_rs_vs_spy(df_1d: pd.DataFrame | None, direction: str) -> tuple[float | N
 
 def get_sr_context(
     df_1d: pd.DataFrame | None, current_price: float, direction: str, be_pct: float | None = None
-) -> tuple[str, float | None]:
+) -> tuple[str, float | None, float | None]:
     if df_1d is None or df_1d.empty or len(df_1d) < 30 or current_price <= 0:
-        return "N/A", None
+        return "N/A", None, None
 
     recent = df_1d.tail(180).copy()
     highs = find_pivots(recent["High"], left=4, right=4, mode="high")
     lows = find_pivots(recent["Low"], left=4, right=4, mode="low")
 
-    levels = []
-    for idx in highs:
-        levels.append((float(recent["High"].iloc[idx]), "Res"))
-    for idx in lows:
-        levels.append((float(recent["Low"].iloc[idx]), "Sup"))
+    levels = [(float(recent["High"].iloc[idx]), "Res") for idx in highs]
+    levels += [(float(recent["Low"].iloc[idx]), "Sup") for idx in lows]
 
     h_arr = recent["High"].to_numpy()
     l_arr = recent["Low"].to_numpy()
@@ -309,27 +412,26 @@ def get_sr_context(
         levels.append((rnd, "Round"))
         candidates = [(p, lbl) for p, lbl in levels if p > current_price * 1.003]
         if not candidates:
-            return "CLEAR (Blue Sky)", None
+            return "CLEAR (Blue Sky)", None, None
         nearest_p, nearest_lbl = min(candidates, key=lambda x: x[0])
         dist_pct = ((nearest_p - current_price) / current_price) * 100.0
         wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
         flag = "WALL! " if wall else "CLEAR "
-        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)", nearest_p
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)", round(nearest_p, 2), round(dist_pct, 2)
     else:
         rnd = math.floor((current_price - 0.01) / step) * step
         levels.append((rnd, "Round"))
         candidates = [(p, lbl) for p, lbl in levels if p < current_price * 0.997]
         if not candidates:
-            return "CLEAR (No Floor)", None
+            return "CLEAR (No Floor)", None, None
         nearest_p, nearest_lbl = max(candidates, key=lambda x: x[0])
         dist_pct = ((current_price - nearest_p) / current_price) * 100.0
         wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
         flag = "WALL! " if wall else "CLEAR "
-        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)", nearest_p
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)", round(nearest_p, 2), round(dist_pct, 2)
 
 
 def _prob_of_touch(current_price: float, target_price: float, dte: int, iv_pct: float | None) -> int | None:
-    """Calculates % probability that spot touches target_price before expiry (based on IV & DTE)."""
     if current_price <= 0 or target_price <= 0 or dte <= 0 or not iv_pct or iv_pct <= 0:
         return None
     if target_price == current_price:
@@ -350,7 +452,7 @@ def compute_trade_levels(
     direction: str,
     df_1d: pd.DataFrame | None,
     nearest_sr: float | None,
-    exp_pct: float | None,
+    exp_dte_pct: float | None,
     dte: int,
     iv_pct: float | None,
 ) -> dict:
@@ -365,7 +467,12 @@ def compute_trade_levels(
 
     atr = calc_atr(df_1d, 14)
     buf = 0.5 * atr if atr > 0 else current_price * 0.01
-    move_pct = (exp_pct / 100.0) if (exp_pct and exp_pct > 0) else 0.05
+    if exp_dte_pct and exp_dte_pct > 0:
+        move_pct = exp_dte_pct / 100.0
+    elif iv_pct and iv_pct > 0 and dte > 0:
+        move_pct = (iv_pct / 100.0) * math.sqrt(dte / 365.0)
+    else:
+        move_pct = 0.05
 
     if direction == "bull":
         stop = min(pivot_2_price - buf, current_price * 0.99)
@@ -479,6 +586,24 @@ def get_market_trend() -> str:
         return "UNKNOWN"
 
 
+def get_vix_context() -> tuple[float | None, float | None]:
+    try:
+        df_vix = yf.download("^VIX", period="1mo", interval="1d", progress=False, auto_adjust=False)
+        if df_vix.empty:
+            return None, None
+        df_vix = normalize_df(df_vix)
+        close = df_vix["Close"].dropna()
+        if close.empty:
+            return None, None
+        lvl = float(close.iloc[-1])
+        chg_5d = None
+        if len(close) >= 6 and float(close.iloc[-6]) > 0:
+            chg_5d = ((lvl - float(close.iloc[-6])) / float(close.iloc[-6])) * 100.0
+        return round(lvl, 2), (round(chg_5d, 2) if chg_5d is not None else None)
+    except Exception:
+        return None, None
+
+
 def get_sector_trend(ticker: str) -> str:
     etf = TICKER_SECTOR.get(ticker)
     if not etf:
@@ -532,31 +657,44 @@ def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) 
     return f"NO (below {MA_FAST} & {MA_SLOW})"
 
 
-def bos_confirmation_label(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> str:
+def bos_confirmation_info(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> tuple[str, float | None]:
     if p2 - p1 < 2:
-        return "N/A"
+        return "N/A", None
     between = df.iloc[p1 + 1 : p2]
     if direction == "bear":
         mid_low = float(between["Low"].min())
-        return f"CONFIRMED (< ${mid_low:.2f})" if current_price < mid_low else f"PENDING (Watch < ${mid_low:.2f})"
+        lbl = f"CONFIRMED (< ${mid_low:.2f})" if current_price < mid_low else f"PENDING (Watch < ${mid_low:.2f})"
+        return lbl, round(mid_low, 2)
     mid_high = float(between["High"].max())
-    return f"CONFIRMED (> ${mid_high:.2f})" if current_price > mid_high else f"PENDING (Watch > ${mid_high:.2f})"
+    lbl = f"CONFIRMED (> ${mid_high:.2f})" if current_price > mid_high else f"PENDING (Watch > ${mid_high:.2f})"
+    return lbl, round(mid_high, 2)
 
 
-def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) -> str:
-    if "Volume" not in df.columns or df["Volume"].isna().all():
-        return "N/A"
-    v1, v2 = float(df.loc[p1, "Volume"]), float(df.loc[p2, "Volume"])
-    vol_ma20 = float(df.loc[max(0, last_idx - 19) : last_idx, "Volume"].mean())
-    rvol = (float(df.loc[last_idx, "Volume"]) / vol_ma20) if vol_ma20 > 0 else 0.0
-    exhausted, surge = v2 < v1, rvol >= 1.2
-    if exhausted and surge:
-        return f"EXHAUST+SURGE (RVOL {rvol:.1f}x)"
-    if exhausted:
-        return f"EXHAUSTED (RVOL {rvol:.1f}x)"
-    if surge:
-        return f"SURGE (RVOL {rvol:.1f}x)"
-    return f"NEUTRAL (RVOL {rvol:.1f}x)"
+def vol_confirmation_info(df: pd.DataFrame, p1: int, p2: int, last_idx: int) -> tuple[str, float | None, float | None]:
+    """Non-overlapping RVOL buckets (prior 20 bars excl. last_idx) + explicit P2/P1 exhaustion."""
+    if "Volume" not in df.columns or df["Volume"].isna().all() or last_idx < 1:
+        return "N/A", None, None
+    v1 = float(df.loc[p1, "Volume"] or 0.0)
+    v2 = float(df.loc[p2, "Volume"] or 0.0)
+    p2_vol_ratio = (v2 / v1) if v1 > 0 else None
+    hist_slice = df.loc[max(0, last_idx - 20) : last_idx - 1, "Volume"]
+    vol_ma20 = float(hist_slice.mean()) if len(hist_slice) > 0 else 0.0
+    curr_vol = float(df.loc[last_idx, "Volume"] or 0.0)
+    rvol = (curr_vol / vol_ma20) if vol_ma20 > 0 else None
+
+    if rvol is None:
+        rvol_tag = "VOL N/A"
+    elif rvol < 0.70:
+        rvol_tag = "LOW"
+    elif rvol <= 1.20:
+        rvol_tag = "NORMAL"
+    else:
+        rvol_tag = "SURGE"
+
+    exhausted = p2_vol_ratio is not None and p2_vol_ratio < 1.0
+    ex_tag = "P2_EXHAUST" if exhausted else "P2_HEAVY"
+    rvol_disp = f"{rvol:.2f}x" if rvol is not None else "N/A"
+    return f"{ex_tag} + {rvol_tag} (RVOL {rvol_disp})", (round(rvol, 2) if rvol is not None else None), (round(p2_vol_ratio, 2) if p2_vol_ratio is not None else None)
 
 
 def _get_expiries(ticker: str) -> tuple[str, ...]:
@@ -595,82 +733,171 @@ def _get_chain(ticker: str, expiry: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     return pd.DataFrame(), pd.DataFrame()
 
 
-def _mid_price(row: pd.Series) -> float:
-    bid = float(row.get("bid", 0.0) or 0.0)
-    ask = float(row.get("ask", 0.0) or 0.0)
-    last = float(row.get("lastPrice", 0.0) or 0.0)
-    return (bid + ask) / 2.0 if (bid > 0 and ask > 0) else last
+def _safe_float(val, default: float | None = None) -> float | None:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
 
 
-def _spread_info(row: pd.Series) -> tuple[float | None, str]:
-    bid = float(row.get("bid", 0.0) or 0.0)
-    ask = float(row.get("ask", 0.0) or 0.0)
+def _safe_int(val, default: int = 0) -> int:
+    f = _safe_float(val, None)
+    return int(f) if f is not None else default
+
+
+def _validate_leg_quote(
+    row: pd.Series,
+    spot: float,
+    opt_type: str,
+    check_liquidity: bool = True,
+    max_sprd: float = MAX_SPREAD_PCT,
+    min_oi: int = MIN_OPEN_INTEREST,
+    min_mid: float = MIN_OPTION_MID,
+) -> tuple[bool, list[str], dict]:
+    """Strict option leg validation: rejects missing/zero bid-ask, below-intrinsic, stub prices, low OI, wide spreads."""
+    strike = _safe_float(row.get("strike"), 0.0) or 0.0
+    bid = _safe_float(row.get("bid"), 0.0) or 0.0
+    ask = _safe_float(row.get("ask"), 0.0) or 0.0
+    last = _safe_float(row.get("lastPrice"), 0.0) or 0.0
+    oi = _safe_int(row.get("openInterest"), 0)
+    vol = _safe_int(row.get("volume"), 0)
+    iv_raw = _safe_float(row.get("impliedVolatility"), 0.0) or 0.0
+    iv_pct = iv_raw * 100.0
+    iv_ok = MIN_IV_PCT <= iv_pct <= MAX_IV_PCT
+
+    intrinsic = max(0.0, spot - strike) if opt_type == "call" else max(0.0, strike - spot)
+    flags: list[str] = []
+
     if bid <= 0 or ask <= 0 or ask < bid:
-        return None, "Sprd N/A"
-    mid = (bid + ask) / 2.0
-    if mid <= 0:
-        return None, "Sprd N/A"
-    sprd_pct = ((ask - bid) / mid) * 100.0
-    flag = " [Wide Sprd!]" if sprd_pct > MAX_SPREAD_PCT else ""
-    return sprd_pct, f"Sprd {sprd_pct:.1f}%{flag}"
+        mid = last if last > 0 else 0.0
+        sprd_pct = None
+        flags.append("Bad Quote!")
+        flags.append("Sprd N/A")
+    else:
+        mid = (bid + ask) / 2.0
+        sprd_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else None
+        if mid < max(0.0, intrinsic - INTRINSIC_TOL):
+            flags.append("Below Intrinsic!")
+        if mid < min_mid:
+            flags.append("Stub Quote!")
+        if check_liquidity and (sprd_pct is None or sprd_pct > max_sprd):
+            flags.append("Wide Sprd!")
+
+    if check_liquidity and oi < min_oi:
+        flags.append("Low OI!")
+
+    metrics = {
+        "strike": strike,
+        "bid": round(bid, 2),
+        "ask": round(ask, 2),
+        "mid": round(mid, 2),
+        "spread_pct": round(sprd_pct, 1) if sprd_pct is not None else None,
+        "oi": oi,
+        "vol": vol,
+        "intrinsic": round(intrinsic, 2),
+        "iv_decimal": iv_raw if iv_ok else None,
+        "iv_pct": round(iv_pct, 1) if iv_ok else None,
+    }
+    return len(flags) == 0, flags, metrics
 
 
 def _fmt_strike(strike: float) -> str:
     return f"${strike:.0f}" if strike == int(strike) else f"${strike:.2f}"
 
 
-def _get_next_earnings_date(ticker: str) -> date | None:
-    if ticker in _earnings_date_cache:
-        return _earnings_date_cache[ticker]
+def _get_ticker_calendar(ticker: str) -> dict[str, date | None]:
+    """Fetches earnings date & ex-dividend date ONCE per ticker (zero extra call for ex-div)."""
+    if ticker in _calendar_cache:
+        return _calendar_cache[ticker]
+    res: dict[str, date | None] = {"earnings_date": None, "ex_div_date": None}
     if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
-        _earnings_date_cache[ticker] = None
-        return None
+        _calendar_cache[ticker] = res
+        return res
 
     today = datetime.now(timezone.utc).date()
-    earn_dt: date | None = None
     try:
         cal = yf.Ticker(ticker).calendar
-        if isinstance(cal, dict) and "Earnings Date" in cal:
-            vals = cal["Earnings Date"]
-            if isinstance(vals, (list, tuple)) and vals:
-                for v in vals:
-                    d = v.date() if isinstance(v, datetime) else v
-                    if isinstance(d, date) and d >= today:
-                        earn_dt = d
-                        break
+        if isinstance(cal, dict):
+            ev = cal.get("Earnings Date")
+            vals = ev if isinstance(ev, (list, tuple)) else ([ev] if ev is not None else [])
+            for v in vals:
+                d = v.date() if isinstance(v, datetime) else v
+                if isinstance(d, date) and d >= today:
+                    res["earnings_date"] = d
+                    break
+            xd = cal.get("Ex-Dividend Date")
+            if xd is not None:
+                xd_d = xd.date() if isinstance(xd, datetime) else xd
+                if isinstance(xd_d, date) and xd_d >= today:
+                    res["ex_div_date"] = xd_d
     except Exception:
         pass
 
-    if earn_dt is None:
+    if res["earnings_date"] is None:
         try:
             ed_df = yf.Ticker(ticker).get_earnings_dates(limit=8)
             if ed_df is not None and not ed_df.empty:
-                future = [idx.date() for idx in ed_df.index if idx.date() >= today]
+                future = [pd.Timestamp(idx).date() for idx in ed_df.index if pd.Timestamp(idx).date() >= today]
                 if future:
-                    earn_dt = min(future)
+                    res["earnings_date"] = min(future)
         except Exception:
             pass
 
-    _earnings_date_cache[ticker] = earn_dt
-    return earn_dt
+    _calendar_cache[ticker] = res
+    return res
 
 
-def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> tuple[str, bool]:
+def get_short_pct_float(ticker: str) -> float | None:
+    if not FETCH_SHORT_INTEREST:
+        return None
     if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
-        return "N/A (ETF/Crypto)", False
+        return None
+    if ticker in _short_interest_cache:
+        return _short_interest_cache[ticker]
+    val: float | None = None
+    try:
+        info = yf.Ticker(ticker).info or {}
+        raw = _safe_float(info.get("shortPercentOfFloat"), None)
+        if raw is not None and raw >= 0:
+            val = round(raw * 100.0 if raw <= 1.5 else raw, 2)
+    except Exception:
+        val = None
+    _short_interest_cache[ticker] = val
+    return val
+
+
+def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> dict:
+    empty = {
+        "summary": "N/A (ETF/Crypto)" if (ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD")) else "N/A",
+        "earn_in_dte": False,
+        "days_to_earnings": None,
+        "earn_buffer_days": None,
+        "days_to_ex_div": None,
+    }
+    if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
+        return empty
 
     cache_key = (ticker, contract_dte)
     if cache_key in _earnings_info_cache:
         return _earnings_info_cache[cache_key]
 
-    earn_dt = _get_next_earnings_date(ticker)
-    if earn_dt is None:
-        _earnings_info_cache[cache_key] = ("N/A", False)
-        return "N/A", False
-
+    cal = _get_ticker_calendar(ticker)
     today = datetime.now(timezone.utc).date()
+    earn_dt = cal["earnings_date"]
+    ex_div_dt = cal["ex_div_date"]
+    days_to_ex_div = (ex_div_dt - today).days if ex_div_dt is not None else None
+
+    if earn_dt is None:
+        empty["days_to_ex_div"] = days_to_ex_div
+        _earnings_info_cache[cache_key] = empty
+        return empty
+
     days_to_earn = (earn_dt - today).days
-    in_dte = days_to_earn <= contract_dte
+    buffer_days = days_to_earn - contract_dte
+    in_dte = buffer_days <= 0
 
     imp_str = "Imp N/A"
     expiries = _get_expiries(ticker)
@@ -680,77 +907,181 @@ def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> t
         if not calls.empty and not puts.empty:
             atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]].iloc[0]
             atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]].iloc[0]
-            imp_move = _mid_price(atm_call) + _mid_price(atm_put)
-            imp_pct = (imp_move / current_price) * 100.0
-            if imp_move > 0:
-                imp_str = f"Imp ±${imp_move:.2f} (±{imp_pct:.1f}%)"
+            _, _, cm = _validate_leg_quote(atm_call, current_price, "call", check_liquidity=False)
+            _, _, pm = _validate_leg_quote(atm_put, current_price, "put", check_liquidity=False)
+            if cm["bid"] > 0 and pm["bid"] > 0:
+                imp_move = cm["mid"] + pm["mid"]
+                imp_pct = (imp_move / current_price) * 100.0
+                if imp_move > 0:
+                    imp_str = f"Imp ±${imp_move:.2f} (±{imp_pct:.1f}%)"
 
-    status = "[IN DTE!]" if in_dte else "Clear"
-    summary = f"{earn_dt.isoformat()} ({days_to_earn}d) | {imp_str} {status}"
-    _earnings_info_cache[cache_key] = (summary, in_dte)
-    return summary, in_dte
+    if in_dte:
+        status = "[IN DTE!]"
+    elif buffer_days < MIN_EARN_BUFFER_DAYS:
+        status = f"[TIGHT +{buffer_days}d!]"
+    else:
+        status = f"Clear (+{buffer_days}d)"
+
+    res = {
+        "summary": f"{earn_dt.isoformat()} ({days_to_earn}d) | {imp_str} {status}",
+        "earn_in_dte": in_dte,
+        "days_to_earnings": days_to_earn,
+        "earn_buffer_days": buffer_days,
+        "days_to_ex_div": days_to_ex_div,
+    }
+    _earnings_info_cache[cache_key] = res
+    return res
 
 
-def get_options_projection(ticker: str, current_price: float, direction: str) -> dict:
-    cache_key = f"{ticker}_{direction}"
-    if cache_key in _options_cache:
-        return _options_cache[cache_key]
-
-    empty = {"flow_str": "N/A (No Options)", "iv_pct": None, "iv_skew": None, "exp_pct": None, "align": "NONE"}
+def get_expiry_metrics_and_flow(
+    ticker: str,
+    current_price: float,
+    direction: str,
+    selected_expiry: str | None = None,
+    selected_dte: int | None = None,
+) -> dict:
+    """
+    Pulls:
+      - Call/Put flow & walls from near-term chain (filtered to live bid>0 within +/-15% of spot)
+      - ATM IV, IV skew, and expected move % strictly from SELECTED expiry (with IV*sqrt(DTE/365) fallback)
+    """
+    empty = {
+        "flow_str": "N/A (No Options)",
+        "iv_pct": None,
+        "iv_skew": None,
+        "exp_move_dte_pct": None,
+        "exp_move_dte_usd": None,
+        "exp_move_src": "none",
+        "pc_vol_ratio": None,
+        "call_wall": None,
+        "put_wall": None,
+        "align": "NONE",
+    }
     expiries = _get_expiries(ticker)
-    if not expiries:
-        _options_cache[cache_key] = empty
+    if not expiries or current_price <= 0:
         return empty
 
-    calls, puts = _get_chain(ticker, expiries[0])
-    if calls.empty or puts.empty:
-        empty["flow_str"] = "N/A"
-        _options_cache[cache_key] = empty
-        return empty
+    flow_exp = selected_expiry if selected_expiry else expiries[0]
+    if selected_expiry is None:
+        today = datetime.now(timezone.utc).date()
+        for e in expiries:
+            if (datetime.strptime(e, "%Y-%m-%d").date() - today).days >= 1:
+                flow_exp = e
+                break
 
-    try:
-        calls["volume"] = calls["volume"].fillna(0)
-        puts["volume"] = puts["volume"].fillna(0)
-        call_vol, put_vol = calls["volume"].sum(), puts["volume"].sum()
-        pc_vol = (put_vol / call_vol) if call_vol > 0 else 0.0
+    cache_key = (ticker, f"{flow_exp}|{selected_expiry or ''}|{direction}")
+    if cache_key in _flow_cache:
+        return _flow_cache[cache_key]
 
-        c_col = "volume" if call_vol > 0 else "openInterest"
-        p_col = "volume" if put_vol > 0 else "openInterest"
-        top_call_strike = float(calls.sort_values(c_col, ascending=False).iloc[0]["strike"])
-        top_put_strike = float(puts.sort_values(p_col, ascending=False).iloc[0]["strike"])
+    f_calls, f_puts = _get_chain(ticker, expiries[0])
+    if f_calls.empty or f_puts.empty:
+        f_calls, f_puts = _get_chain(ticker, flow_exp)
 
-        atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]].iloc[0]
-        atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+    pc_vol: float | None = None
+    top_call_strike: float | None = None
+    top_put_strike: float | None = None
+    align = "MIXED"
+    if not f_calls.empty and not f_puts.empty:
+        lo_s = current_price * (1.0 - WALL_MAX_PCT_FROM_SPOT)
+        hi_s = current_price * (1.0 + WALL_MAX_PCT_FROM_SPOT)
+        fc = f_calls.copy()
+        fp = f_puts.copy()
+        fc["volume"] = fc["volume"].fillna(0)
+        fp["volume"] = fp["volume"].fillna(0)
+        fc["openInterest"] = fc["openInterest"].fillna(0)
+        fp["openInterest"] = fp["openInterest"].fillna(0)
+        fc["bid"] = fc["bid"].fillna(0)
+        fp["bid"] = fp["bid"].fillna(0)
 
-        call_iv = float(atm_call["impliedVolatility"]) * 100.0
-        put_iv = float(atm_put["impliedVolatility"]) * 100.0
-        atm_iv = (call_iv + put_iv) / 2.0
-        iv_skew = put_iv - call_iv
+        fc_near = fc[(fc["strike"] >= lo_s) & (fc["strike"] <= hi_s) & (fc["bid"] > 0)]
+        fp_near = fp[(fp["strike"] >= lo_s) & (fp["strike"] <= hi_s) & (fp["bid"] > 0)]
+        if fc_near.empty:
+            fc_near = fc[(fc["strike"] >= lo_s) & (fc["strike"] <= hi_s)]
+        if fp_near.empty:
+            fp_near = fp[(fp["strike"] >= lo_s) & (fp["strike"] <= hi_s)]
 
-        exp_move = _mid_price(atm_call) + _mid_price(atm_put)
-        exp_pct = (exp_move / current_price) * 100.0 if current_price > 0 else 0.0
+        call_vol = float(fc_near["volume"].sum()) if not fc_near.empty else 0.0
+        put_vol = float(fp_near["volume"].sum()) if not fp_near.empty else 0.0
+        if call_vol > 0:
+            pc_vol = put_vol / call_vol
 
-        if direction == "bear":
-            align = "ALIGNED (Bear Flow)" if pc_vol >= 1.2 else ("AGAINST (Call Flow)" if 0 < pc_vol <= 0.8 else "MIXED")
-        else:
-            align = "ALIGNED (Bull Flow)" if 0 < pc_vol <= 0.8 else ("AGAINST (Put Flow)" if pc_vol >= 1.2 else "MIXED")
+        if not fc_near.empty:
+            c_col = "volume" if call_vol > 0 else "openInterest"
+            if float(fc_near[c_col].sum()) > 0:
+                top_call_strike = float(fc_near.sort_values(c_col, ascending=False).iloc[0]["strike"])
+        if not fp_near.empty:
+            p_col = "volume" if put_vol > 0 else "openInterest"
+            if float(fp_near[p_col].sum()) > 0:
+                top_put_strike = float(fp_near.sort_values(p_col, ascending=False).iloc[0]["strike"])
 
-        res = {
-            "flow_str": (
-                f"{align} | IV {atm_iv:.1f}% (Skew {iv_skew:+.1f}%) | Exp ±${exp_move:.2f} (±{exp_pct:.1f}%) | "
-                f"P/C Vol {pc_vol:.2f} | C:{_fmt_strike(top_call_strike)} / P:{_fmt_strike(top_put_strike)}"
-            ),
-            "iv_pct": round(atm_iv, 1),
-            "iv_skew": round(iv_skew, 1),
-            "exp_pct": round(exp_pct, 1),
-            "align": align,
-        }
-        _options_cache[cache_key] = res
-        return res
-    except Exception:
-        empty["flow_str"] = "N/A"
-        _options_cache[cache_key] = empty
-        return empty
+        if pc_vol is not None:
+            if direction == "bear":
+                align = "ALIGNED (Bear Flow)" if pc_vol >= 1.2 else ("AGAINST (Call Flow)" if 0 < pc_vol <= 0.8 else "MIXED")
+            else:
+                align = "ALIGNED (Bull Flow)" if 0 < pc_vol <= 0.8 else ("AGAINST (Put Flow)" if pc_vol >= 1.2 else "MIXED")
+
+    target_exp = selected_expiry or flow_exp
+    today = datetime.now(timezone.utc).date()
+    dte_use = selected_dte if selected_dte is not None else max(1, (datetime.strptime(target_exp, "%Y-%m-%d").date() - today).days)
+    s_calls, s_puts = _get_chain(ticker, target_exp)
+
+    atm_iv: float | None = None
+    iv_skew: float | None = None
+    exp_move_usd: float | None = None
+    exp_move_pct: float | None = None
+    exp_src = "none"
+
+    if not s_calls.empty and not s_puts.empty:
+        sc_live = s_calls[(s_calls["bid"].fillna(0) > 0) & (s_calls["ask"].fillna(0) >= s_calls["bid"].fillna(0))]
+        sp_live = s_puts[(s_puts["bid"].fillna(0) > 0) & (s_puts["ask"].fillna(0) >= s_puts["bid"].fillna(0))]
+        sc_pool = sc_live if not sc_live.empty else s_calls
+        sp_pool = sp_live if not sp_live.empty else s_puts
+
+        atm_call = sc_pool.iloc[(sc_pool["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+        atm_put = sp_pool.iloc[(sp_pool["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+        _, _, cm = _validate_leg_quote(atm_call, current_price, "call", check_liquidity=False)
+        _, _, pm = _validate_leg_quote(atm_put, current_price, "put", check_liquidity=False)
+
+        c_skew_ok = cm["bid"] > 0 and cm["iv_pct"] is not None and cm["spread_pct"] is not None and cm["spread_pct"] <= MAX_SKEW_LEG_SPREAD_PCT
+        p_skew_ok = pm["bid"] > 0 and pm["iv_pct"] is not None and pm["spread_pct"] is not None and pm["spread_pct"] <= MAX_SKEW_LEG_SPREAD_PCT
+        clean_ivs = [iv_v for ok_f, iv_v in ((c_skew_ok, cm["iv_pct"]), (p_skew_ok, pm["iv_pct"])) if ok_f and iv_v is not None]
+        valid_ivs = clean_ivs if clean_ivs else [x for x in (cm["iv_pct"], pm["iv_pct"]) if x is not None]
+        if valid_ivs:
+            atm_iv = sum(valid_ivs) / len(valid_ivs)
+
+        if c_skew_ok and p_skew_ok:
+            iv_skew = pm["iv_pct"] - cm["iv_pct"]
+
+        if c_skew_ok and p_skew_ok and abs(cm["strike"] - pm["strike"]) <= max(0.01, current_price * 0.02):
+            exp_move_usd = cm["mid"] + pm["mid"]
+            exp_move_pct = (exp_move_usd / current_price) * 100.0
+            exp_src = f"straddle_{dte_use}d"
+        elif atm_iv is not None and dte_use > 0:
+            exp_move_pct = atm_iv * math.sqrt(dte_use / 365.0)
+            exp_move_usd = current_price * (exp_move_pct / 100.0)
+            exp_src = f"iv_1sig_{dte_use}d"
+
+    iv_txt = f"IV {atm_iv:.1f}%" if atm_iv is not None else "IV N/A"
+    skew_txt = f"Skew {iv_skew:+.1f}%" if iv_skew is not None else "Skew N/A"
+    exp_txt = f"Exp({dte_use}d) ±${exp_move_usd:.2f} (±{exp_move_pct:.1f}%)" if (exp_move_usd and exp_move_pct) else "Exp N/A"
+    pc_txt = f"P/C Vol {pc_vol:.2f}" if pc_vol is not None else "P/C Vol N/A"
+    cw_txt = _fmt_strike(top_call_strike) if top_call_strike is not None else "N/A"
+    pw_txt = _fmt_strike(top_put_strike) if top_put_strike is not None else "N/A"
+
+    res = {
+        "flow_str": f"{align} | {iv_txt} ({skew_txt}) | {exp_txt} | {pc_txt} | C:{cw_txt} / P:{pw_txt}",
+        "iv_pct": round(atm_iv, 1) if atm_iv is not None else None,
+        "iv_skew": round(iv_skew, 1) if iv_skew is not None else None,
+        "exp_move_dte_pct": round(exp_move_pct, 2) if exp_move_pct is not None else None,
+        "exp_move_dte_usd": round(exp_move_usd, 2) if exp_move_usd is not None else None,
+        "exp_move_src": exp_src,
+        "pc_vol_ratio": round(pc_vol, 2) if pc_vol is not None else None,
+        "call_wall": round(top_call_strike, 2) if top_call_strike is not None else None,
+        "put_wall": round(top_put_strike, 2) if top_put_strike is not None else None,
+        "align": align,
+    }
+    _flow_cache[cache_key] = res
+    return res
 
 
 def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int, min_dte: int = MIN_DTE_FLOOR) -> tuple[str, int]:
@@ -772,15 +1103,15 @@ def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int, min_dte: in
     return eligible[0][0], eligible[0][1]
 
 
-def _edge_check_label(be_pct: float | None, exp_pct: float | None) -> str:
-    if be_pct is None or exp_pct is None or exp_pct <= 0:
-        return "N/A"
-    abs_be = abs(be_pct)
-    if abs_be <= exp_pct:
-        return "Realistic"
-    if abs_be <= exp_pct * 1.5:
-        return "Fair"
-    return "Stretched"
+def _edge_check_info(be_pct: float | None, exp_move_dte_pct: float | None) -> tuple[str, float | None]:
+    if be_pct is None or exp_move_dte_pct is None or exp_move_dte_pct <= 0:
+        return "N/A", None
+    ratio = abs(be_pct) / exp_move_dte_pct
+    if ratio <= 0.80:
+        return "Realistic", round(ratio, 2)
+    if ratio <= 1.05:
+        return "Fair", round(ratio, 2)
+    return "Stretched", round(ratio, 2)
 
 
 def suggest_option_play(
@@ -790,40 +1121,72 @@ def suggest_option_play(
     signal: str,
     bos_confirm: str,
     ma_confirm: str,
-    opt_info: dict,
     confluence_count: int = 1,
     iv_rank: float | None = None,
 ) -> dict:
     target_dte = TF_TARGET_DTE.get(timeframe, 38)
+    direction = "bull" if "BULLISH" in signal else "bear"
+    is_bull = direction == "bull"
+    opt_char = "C" if is_bull else "P"
+    opt_type = "call" if is_bull else "put"
+
     base = {
         "play_text": "SPOT / SHARES ONLY (No Options)",
+        "opt_info": get_expiry_metrics_and_flow(ticker, current_price, direction),
+        "opt_structure": "NONE",
+        "opt_exp": None,
         "dte": target_dte,
+        "opt_type": None,
+        "opt_long_strike": None,
+        "opt_short_strike": None,
+        "opt_bid": None,
+        "opt_ask": None,
+        "opt_mid": None,
+        "opt_vol": None,
+        "short_leg_oi": None,
+        "short_leg_vol": None,
+        "short_leg_bid": None,
+        "short_leg_ask": None,
+        "short_leg_spread_pct": None,
+        "max_profit": None,
+        "debit_rr_ratio": None,
+        "wide_leg": None,
         "be_pct": None,
+        "be_vs_exp_dte": None,
         "oi": None,
+        "vol_oi_num": None,
         "vol_oi_ratio": "N/A",
         "spread_pct": None,
         "delta": None,
+        "gamma": None,
         "theta": None,
+        "theta_pct_daily": None,
         "vega": None,
         "edge_check": "N/A",
+        "is_liquid_valid": False,
+        "earn_info": get_earnings_info(ticker, current_price, target_dte),
     }
-    options_flow = opt_info["flow_str"]
-    if "N/A (No Options)" in options_flow or options_flow == "N/A":
-        return base
 
     expiries = _get_expiries(ticker)
-    if not expiries:
+    if not expiries or current_price <= 0:
         return base
 
-    is_bull = "BULLISH" in signal
-    opt_char = "C" if is_bull else "P"
-    opt_type = "call" if is_bull else "put"
-    dte_label = TF_DTE_LABEL.get(timeframe, "30-45 DTE")
     expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte, min_dte=MIN_DTE_FLOOR)
+    base["opt_exp"] = expiry
     base["dte"] = actual_dte
     T = max(actual_dte, 1) / 365.0
+
+    opt_info = get_expiry_metrics_and_flow(ticker, current_price, direction, selected_expiry=expiry, selected_dte=actual_dte)
+    base["opt_info"] = opt_info
+    earn_info = get_earnings_info(ticker, current_price, actual_dte)
+    base["earn_info"] = earn_info
+
     iv = opt_info["iv_pct"]
-    exp_pct = opt_info["exp_pct"]
+    exp_dte_pct = opt_info["exp_move_dte_pct"]
+    options_flow = opt_info["flow_str"]
+
+    if "N/A (No Options)" in options_flow:
+        return base
 
     bos_ok = bos_confirm.startswith("CONFIRMED")
     ma_ok = "(YES)" in ma_confirm
@@ -838,120 +1201,211 @@ def suggest_option_play(
 
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
+    pref_idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
 
-    def _vol_oi_label(vol_val: int, oi_val: int) -> str:
-        ratio = vol_val / max(oi_val, 1)
-        if ratio >= 1.5 and vol_val >= 500:
-            return f"{ratio:.2f}x (UNUSUAL FLOW!)"
-        return f"{ratio:.2f}x"
+    earn_buf = earn_info["earn_buffer_days"]
+    earn_safe = (earn_buf is None) or (earn_buf >= MIN_EARN_BUFFER_DAYS)
 
-    def populate_single(row: pd.Series, prefix: str, suffix: str = "") -> dict:
-        strike = float(row["strike"])
-        px = _mid_price(row)
-        leg_iv = float(row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+    def _vol_oi(vol_val: int, oi_val: int) -> tuple[float | None, str]:
+        if oi_val <= 0:
+            return None, "N/A"
+        ratio = vol_val / oi_val
+        lbl = f"{ratio:.2f}x (UNUSUAL FLOW!)" if (ratio >= 1.5 and vol_val >= 500) else f"{ratio:.2f}x"
+        return round(ratio, 2), lbl
+
+    def _pick_best_single_idx(start_idx: int) -> int:
+        offsets = [0, -1, 1, -2, 2] if is_bull else [0, 1, -1, 2, -2]
+        for off in offsets:
+            cand = start_idx + off
+            if 0 <= cand < len(df_opt):
+                ok, _, _ = _validate_leg_quote(df_opt.iloc[cand], current_price, opt_type, check_liquidity=True)
+                if ok:
+                    return cand
+        return start_idx
+
+    def populate_single(row: pd.Series, prefix: str, allow_high_conv: bool = False, note_suffix: str = "") -> dict:
+        ok, flags, m = _validate_leg_quote(row, current_price, opt_type, check_liquidity=True)
+        strike = m["strike"]
+        px = m["mid"]
+        leg_iv = m["iv_decimal"] or ((iv or 0.0) / 100.0)
         g = bs_greeks(current_price, strike, T, leg_iv, opt_type)
-        sprd_pct, sprd_lbl = _spread_info(row)
-        oi_raw = row.get("openInterest", 0)
-        vol_raw = row.get("volume", 0)
-        oi_val = int(0 if pd.isna(oi_raw) else oi_raw)
-        vol_val = int(0 if pd.isna(vol_raw) else vol_raw)
-        oi_flag = " [Low OI!]" if oi_val < MIN_OPEN_INTEREST else ""
+        theta_pct_daily = (abs(g["theta"]) / px * 100.0) if px > 0 else None
+
         be = strike + px if is_bull else strike - px
-        be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 else 0.0
+        be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and px > 0 else None
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
+        vol_oi_num, vol_oi_lbl = _vol_oi(m["vol"], m["oi"])
+
+        is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok and earn_safe)
+        conv = " (High Conv.)" if is_hc else ""
+        flag_str = f" [{' | '.join(flags)}]" if flags else ""
+        sprd_lbl = f"Sprd {m['spread_pct']:.1f}%" if m["spread_pct"] is not None else "Sprd N/A"
+
         base.update({
             "play_text": (
                 f"{prefix}{expiry} {_fmt_strike(strike)}{opt_char} @ ${px:.2f} (${px * 100:.0f}/ct) | "
-                f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | OI {oi_val}/V {vol_val}{oi_flag} | "
-                f"{sprd_lbl} | {_fmt_greeks(g)} | {actual_dte} DTE{suffix}"
+                f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | OI {m['oi']}/V {m['vol']} | "
+                f"{sprd_lbl} | {_fmt_greeks(g)} | {actual_dte} DTE{conv}{note_suffix}{flag_str}"
+            ) if be_pct is not None else (
+                f"{prefix}{expiry} {_fmt_strike(strike)}{opt_char} — invalid quote{flag_str}"
             ),
-            "be_pct": round(be_pct, 2),
-            "oi": oi_val,
-            "vol_oi_ratio": _vol_oi_label(vol_val, oi_val),
-            "spread_pct": round(sprd_pct, 1) if sprd_pct is not None else None,
+            "opt_structure": "OUTRIGHT",
+            "opt_type": opt_char,
+            "opt_long_strike": round(strike, 2),
+            "opt_bid": m["bid"],
+            "opt_ask": m["ask"],
+            "opt_mid": m["mid"],
+            "opt_vol": m["vol"],
+            "be_pct": round(be_pct, 2) if be_pct is not None else None,
+            "be_vs_exp_dte": be_vs_exp,
+            "oi": m["oi"],
+            "vol_oi_num": vol_oi_num,
+            "vol_oi_ratio": vol_oi_lbl,
+            "spread_pct": m["spread_pct"],
             "delta": round(g["delta"], 2),
-            "theta": round(g["theta"], 2),
-            "vega": round(g["vega"], 2),
-            "edge_check": _edge_check_label(be_pct, exp_pct),
+            "gamma": round(g["gamma"], 4),
+            "theta": round(_clean_zero(g["theta"], 0.0005), 3),
+            "theta_pct_daily": round(theta_pct_daily, 2) if theta_pct_daily is not None else None,
+            "vega": round(_clean_zero(g["vega"], 0.0005), 3),
+            "edge_check": edge_lbl,
+            "is_liquid_valid": ok,
         })
         return base
 
-    if not bos_ok and not ma_ok:
-        return populate_single(df_opt.iloc[atm_idx], "WAIT (Need BOS/MA) | Watch ")
-
-    if against:
-        base["play_text"] = f"CAUTION (Flow Against) | Shares or Wait ({dte_label})"
-        return base
-
-    prefix = "" if (bos_ok and ma_ok) else "EARLY: "
-    conv = " (High Conv.)" if (bos_ok and ma_ok and aligned and confluence_count >= 2) else ""
-
-    def debit_spread_result(note_prefix: str = "", note_suffix: str = "") -> dict:
-        long_row = df_opt.iloc[atm_idx]
+    def debit_spread_result(note_prefix: str = "", note_suffix: str = "", allow_high_conv: bool = False) -> dict:
+        long_idx = _pick_best_single_idx(atm_idx)
+        long_row = df_opt.iloc[long_idx]
         long_strike = float(long_row["strike"])
         target_short = current_price * (1.05 if is_bull else 0.95)
-        candidates = df_opt[df_opt["strike"] > long_strike] if is_bull else df_opt[df_opt["strike"] < long_strike]
-        if candidates.empty:
-            return populate_single(df_opt.iloc[max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)], f"{note_prefix}{prefix}Buy ", f"{conv}{note_suffix}")
-        short_row = candidates.iloc[(candidates["strike"] - target_short).abs().argsort()[:1]].iloc[0]
+        cands = df_opt[df_opt["strike"] > long_strike] if is_bull else df_opt[df_opt["strike"] < long_strike]
+        if cands.empty:
+            return populate_single(df_opt.iloc[pref_idx], f"{note_prefix}{prefix}Buy ", allow_high_conv=allow_high_conv, note_suffix=note_suffix)
 
-        short_strike = float(short_row["strike"])
+        cands = cands.copy()
+        cands["_dist"] = (cands["strike"] - target_short).abs()
+        cands = cands.sort_values("_dist")
+
+        short_row = cands.iloc[0]
+        for _, crow in cands.head(6).iterrows():
+            ok_s, _, ms_try = _validate_leg_quote(crow, current_price, opt_type, check_liquidity=True)
+            if ok_s and ms_try["strike"] != long_strike:
+                short_row = crow
+                break
+
+        ok_l, flags_l, ml = _validate_leg_quote(long_row, current_price, opt_type, check_liquidity=True)
+        ok_s, flags_s, ms = _validate_leg_quote(short_row, current_price, opt_type, check_liquidity=True)
+
+        short_strike = ms["strike"]
         width = abs(short_strike - long_strike)
-        debit = max(0.01, _mid_price(long_row) - _mid_price(short_row))
+        raw_debit = ml["mid"] - ms["mid"]
+        spread_flags = sorted(set(flags_l + flags_s))
+        if ml["bid"] <= 0 or ms["bid"] <= 0 or raw_debit < MIN_OPTION_MID:
+            spread_flags.append("Stub Quote!")
+        if width <= 0 or raw_debit >= max(0.0, width - 0.02):
+            spread_flags.append("Bad Quote!")
+
+        ok_all = ok_l and ok_s and ("Stub Quote!" not in spread_flags) and ("Bad Quote!" not in spread_flags)
+        debit = max(0.0, raw_debit)
         max_profit = max(0.0, width - debit)
+        debit_rr = (max_profit / debit) if debit >= MIN_OPTION_MID else None
+
         be = long_strike + debit if is_bull else long_strike - debit
-        be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 else 0.0
+        be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and debit > 0 else None
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
 
-        ls, _ = _spread_info(long_row)
-        ss, _ = _spread_info(short_row)
-        valid_sprds = [s for s in (ls, ss) if s is not None]
-        worst_sprd = max(valid_sprds) if valid_sprds else None
-        sprd_lbl = f"MaxSprd {worst_sprd:.1f}%{' [Wide Sprd!]' if worst_sprd > MAX_SPREAD_PCT else ''}" if worst_sprd is not None else "Sprd N/A"
+        ls, ss = ml["spread_pct"], ms["spread_pct"]
+        if ls is not None and ss is not None:
+            worst_sprd = max(ls, ss)
+            wide_leg = "LONG" if ls >= ss else "SHORT"
+        elif ls is not None:
+            worst_sprd, wide_leg = ls, "LONG"
+        elif ss is not None:
+            worst_sprd, wide_leg = ss, "SHORT"
+        else:
+            worst_sprd, wide_leg = None, "BOTH"
 
-        l_oi = int(0 if pd.isna(long_row.get("openInterest", 0)) else long_row.get("openInterest", 0))
-        s_oi = int(0 if pd.isna(short_row.get("openInterest", 0)) else short_row.get("openInterest", 0))
-        l_vol = int(0 if pd.isna(long_row.get("volume", 0)) else long_row.get("volume", 0))
-        min_oi = min(l_oi, s_oi)
-        oi_flag = " [Low OI!]" if min_oi < MIN_OPEN_INTEREST else ""
+        min_oi = min(ml["oi"], ms["oi"])
+        vol_oi_num, vol_oi_lbl = _vol_oi(ml["vol"], ml["oi"])
 
-        l_iv = float(long_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
-        s_iv = float(short_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+        l_iv = ml["iv_decimal"] or ((iv or 0.0) / 100.0)
+        s_iv = ms["iv_decimal"] or ((iv or 0.0) / 100.0)
         gl = bs_greeks(current_price, long_strike, T, l_iv, opt_type)
         gs = bs_greeks(current_price, short_strike, T, s_iv, opt_type)
-        net_g = {k: gl[k] - gs[k] for k in gl}
+        net_g = {k: _clean_zero(gl[k] - gs[k], 1e-5) for k in gl}
+        theta_pct_daily = (abs(net_g["theta"]) / debit * 100.0) if debit >= MIN_OPTION_MID else None
+
+        is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok_all and earn_safe)
+        conv = " (High Conv.)" if is_hc else ""
+        flag_str = f" [{' | '.join(spread_flags)}]" if spread_flags else ""
+        sprd_lbl = f"MaxSprd {worst_sprd:.1f}%({wide_leg})" if worst_sprd is not None else "Sprd N/A"
 
         base.update({
             "play_text": (
                 f"{note_prefix}{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
                 f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
                 f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | "
-                f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | MinOI {min_oi}{oi_flag} | "
-                f"{sprd_lbl} | {_fmt_greeks(net_g)} | {actual_dte} DTE{conv}{note_suffix}"
+                f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | "
+                f"L:OI {ml['oi']}/V {ml['vol']} S:OI {ms['oi']}/V {ms['vol']} | "
+                f"{sprd_lbl} | {_fmt_greeks(net_g)} | {actual_dte} DTE{conv}{note_suffix}{flag_str}"
+            ) if be_pct is not None else (
+                f"{note_prefix}{prefix}Spread {expiry} {_fmt_strike(long_strike)}/{_fmt_strike(short_strike)}{opt_char} — invalid quote{flag_str}"
             ),
-            "be_pct": round(be_pct, 2),
+            "opt_structure": "DEBIT_SPREAD",
+            "opt_type": opt_char,
+            "opt_long_strike": round(long_strike, 2),
+            "opt_short_strike": round(short_strike, 2),
+            "opt_bid": ml["bid"],
+            "opt_ask": ml["ask"],
+            "opt_mid": round(debit, 2),
+            "opt_vol": ml["vol"],
+            "short_leg_oi": ms["oi"],
+            "short_leg_vol": ms["vol"],
+            "short_leg_bid": ms["bid"],
+            "short_leg_ask": ms["ask"],
+            "short_leg_spread_pct": ms["spread_pct"],
+            "max_profit": round(max_profit, 2),
+            "debit_rr_ratio": round(debit_rr, 2) if debit_rr is not None else None,
+            "wide_leg": wide_leg,
+            "be_pct": round(be_pct, 2) if be_pct is not None else None,
+            "be_vs_exp_dte": be_vs_exp,
             "oi": min_oi,
-            "vol_oi_ratio": _vol_oi_label(l_vol, max(l_oi, 1)),
+            "vol_oi_num": vol_oi_num,
+            "vol_oi_ratio": vol_oi_lbl,
             "spread_pct": round(worst_sprd, 1) if worst_sprd is not None else None,
             "delta": round(net_g["delta"], 2),
-            "theta": round(net_g["theta"], 2),
-            "vega": round(net_g["vega"], 2),
-            "edge_check": _edge_check_label(be_pct, exp_pct),
+            "gamma": round(net_g["gamma"], 4),
+            "theta": round(_clean_zero(net_g["theta"], 0.0005), 3),
+            "theta_pct_daily": round(theta_pct_daily, 2) if theta_pct_daily is not None else None,
+            "vega": round(_clean_zero(net_g["vega"], 0.0005), 3),
+            "edge_check": edge_lbl,
+            "is_liquid_valid": ok_all,
         })
         return base
 
+    if not bos_ok and not ma_ok:
+        pick_idx = _pick_best_single_idx(atm_idx)
+        return populate_single(df_opt.iloc[pick_idx], "WAIT (Need BOS/MA) | Watch ", allow_high_conv=False)
+
+    if against:
+        pick_idx = _pick_best_single_idx(atm_idx)
+        return populate_single(df_opt.iloc[pick_idx], "CAUTION (Flow Against) | Watch ", allow_high_conv=False)
+
+    prefix = "" if (bos_ok and ma_ok) else "EARLY: "
+
     if iv_rank is not None and iv_rank >= 70.0:
-        return debit_spread_result(note_suffix=" [Rich IVR]")
+        return debit_spread_result(note_suffix=" [Rich IVR]", allow_high_conv=True)
 
     if iv is None or iv < 20.0:
-        idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
-        return populate_single(df_opt.iloc[idx], f"{prefix}Buy ", conv)
+        pick_idx = _pick_best_single_idx(pref_idx)
+        return populate_single(df_opt.iloc[pick_idx], f"{prefix}Buy ", allow_high_conv=True)
     if iv < 40.0:
         if aligned or (iv_rank is not None and iv_rank < 30.0):
-            idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
-            return populate_single(df_opt.iloc[idx], f"{prefix}Buy ", conv)
-        return debit_spread_result()
+            pick_idx = _pick_best_single_idx(pref_idx)
+            return populate_single(df_opt.iloc[pick_idx], f"{prefix}Buy ", allow_high_conv=True)
+        return debit_spread_result(allow_high_conv=True)
     if iv < 60.0:
-        return debit_spread_result(note_suffix=" [Cap IV]")
-    return debit_spread_result(note_prefix=f"High IV ({iv:.0f}%): Shares or ")
+        return debit_spread_result(note_suffix=" [Cap IV]", allow_high_conv=True)
+    return debit_spread_result(note_prefix=f"High IV ({iv:.0f}%): Shares or ", allow_high_conv=True)
 
 
 def compute_score(s: dict) -> int:
@@ -1009,8 +1463,12 @@ def compute_score(s: dict) -> int:
     elif sprd is not None and sprd <= 15.0:
         score += 4
 
-    if not s.get("earn_in_dte", False):
+    earn_buf = s.get("earn_buffer_days")
+    if earn_buf is None or earn_buf >= MIN_EARN_BUFFER_DAYS:
         score += 7
+    elif earn_buf > 0:
+        score += 2
+
     if s.get("edge_check") == "Realistic":
         score += 5
     elif s.get("edge_check") == "Fair":
@@ -1023,9 +1481,9 @@ def compute_score(s: dict) -> int:
         elif rr < 1.0:
             score -= 5
 
-    bt = s.get("hist_win_rate", "")
-    m = re.search(r"(\d+)%\s*Win", bt)
-    if m and int(m.group(1)) >= 65:
+    bt_n = s.get("bt_n") or 0
+    bt_win = s.get("bt_win_pct")
+    if bt_n >= MIN_BACKTEST_SAMPLES and bt_win is not None and bt_win >= 65.0:
         score += 3
 
     if s.get("sr_check", "").startswith("WALL!"):
@@ -1034,11 +1492,11 @@ def compute_score(s: dict) -> int:
     return max(0, min(100, score))
 
 
-def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str:
-    if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 20:
-        return "N/A (Low Data)"
-
+def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> dict:
     fwd_bars = BACKTEST_FWD_BARS.get(timeframe, 10)
+    if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 20:
+        return {"hist_win_rate": "N/A (Low Data)", "bt_n": 0, "bt_win_pct": None, "bt_avg_ret_pct": None, "bt_horizon_bars": fwd_bars}
+
     df_bt = df.copy()
     df_bt["RSI"] = wilder_rsi(df_bt["Close"], RSI_PERIOD)
     df_bt = df_bt.dropna(subset=["RSI"]).reset_index(drop=True)
@@ -1067,13 +1525,20 @@ def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str
                 raw_pct = ((exit_px - entry_px) / entry_px) * 100.0
                 moves.append(-raw_pct if direction == "bear" else raw_pct)
 
-    if len(moves) < MIN_BACKTEST_SAMPLES:
-        return f"Low Sample (n={len(moves)})"
+    n = len(moves)
+    if n < MIN_BACKTEST_SAMPLES:
+        return {"hist_win_rate": f"Low Sample (n={n})", "bt_n": n, "bt_win_pct": None, "bt_avg_ret_pct": None, "bt_horizon_bars": fwd_bars}
 
     wins = sum(1 for m in moves if m > 0)
-    win_rate = (wins / len(moves)) * 100.0
-    avg_move = sum(moves) / len(moves)
-    return f"{win_rate:.0f}% Win (n={len(moves)}, Avg {avg_move:+.1f}%)"
+    win_rate = (wins / n) * 100.0
+    avg_move = sum(moves) / n
+    return {
+        "hist_win_rate": f"{win_rate:.0f}% Win (n={n}, Avg {avg_move:+.1f}%)",
+        "bt_n": n,
+        "bt_win_pct": round(win_rate, 1),
+        "bt_avg_ret_pct": round(avg_move, 2),
+        "bt_horizon_bars": fwd_bars,
+    }
 
 
 def format_age_label(days_ago: float, timeframe: str) -> str:
@@ -1119,30 +1584,33 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                     ok = price2 < price1 and (rsi2 - rsi1) >= MIN_RSI_GAP and rsi1 <= OVERSOLD_RSI and ((not REQUIRE_TURN_BACK) or current_rsi > rsi2)
 
                 if ok:
-                    opt_info = get_options_projection(ticker, current_price, direction)
+                    bos_lbl, bos_lvl = bos_confirmation_info(df, p1, p2, current_price, direction)
+                    vol_lbl, rvol, p2_vol_ratio = vol_confirmation_info(df, p1, p2, last_idx)
+                    bt = backtest_divergence(df, timeframe, direction)
                     pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                     signals.append({
                         "ticker": ticker,
                         "timeframe": timeframe,
                         "signal": sig_label,
                         "direction": direction,
-                        "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, direction),
+                        "bos_confirm": bos_lbl,
+                        "bos_level": bos_lvl,
                         "wick_confirm": wick_confirmation_label(df, direction, p1=p1, p2=p2),
-                        "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
-                        "opt_info": opt_info,
-                        "options_flow": opt_info["flow_str"],
-                        "iv_pct": opt_info["iv_pct"],
-                        "iv_skew": opt_info["iv_skew"],
-                        "hist_win_rate": backtest_divergence(df, timeframe, direction),
+                        "vol_confirm": vol_lbl,
+                        "rvol": rvol,
+                        "p2_vol_ratio": p2_vol_ratio,
                         "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, direction),
                         "pct_from_p2": f"{pct_from_p2:+.2f}%",
                         "pivot_1_time": str(df.loc[p1, time_col])[:16],
                         "pivot_2_time": str(df.loc[p2, time_col])[:16],
-                        "pivot_2_price": round(price2, 2),
+                        "p2_price": round(price2, 2),
                         "pivot_2_rsi": round(rsi2, 2),
+                        "div_rsi_delta": round(abs(rsi2 - rsi1), 2),
+                        "pivot_bars_apart": int(p2 - p1),
                         "current_price": round(current_price, 2),
                         "current_rsi": round(current_rsi, 2),
                         "age_label": format_age_label(days_ago, timeframe),
+                        **bt,
                     })
                     break
     return signals
@@ -1158,16 +1626,25 @@ def add_mtf_confluence(signals: list[dict]) -> None:
         s["mtf_confluence"] = f"{len(tfs)}TF ({'+'.join(tfs)})" if len(tfs) > 1 else "1TF"
 
 
-def load_seen() -> set:
-    if os.path.exists(SEEN_FILE):
+def load_seen() -> dict[str, dict]:
+    """Backward-compatible loader: accepts legacy list[str] or dict[str, metadata]."""
+    if not os.path.exists(SEEN_FILE):
+        return {}
+    try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+            raw = json.load(f)
+        if isinstance(raw, list):
+            return {str(k): {"first_seen_at": None, "first_seen_price": None} for k in raw}
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return {}
 
 
-def save_seen(seen: set) -> None:
+def save_seen(seen: dict[str, dict]) -> None:
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, indent=2)
+        json.dump(dict(sorted(seen.items())), f, indent=2)
 
 
 def send_email(subject: str, body: str) -> None:
@@ -1192,12 +1669,19 @@ def send_email(subject: str, body: str) -> None:
 def main() -> None:
     os.makedirs("output", exist_ok=True)
     seen = load_seen()
+    seen_dirty = False
     all_signals = []
     new_signals = []
+    daily_iv_to_log: dict[str, float] = {}
 
     mkt_trend = get_market_trend()
-    quote_status = get_quote_status()
-    print(f"Market Trend: {mkt_trend} | Quote Status: {quote_status}\n")
+    vix_level, vix_5d_chg_pct = get_vix_context()
+    quote_status, market_open = get_quote_status()
+    print(
+        f"Market Trend: {mkt_trend} | VIX: {vix_level} ({vix_5d_chg_pct:+.1f}% 5d) | Quote Status: {quote_status}\n"
+        if vix_5d_chg_pct is not None
+        else f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status}\n"
+    )
 
     for i, ticker in enumerate(TICKERS):
         if i > 0:
@@ -1230,11 +1714,6 @@ def main() -> None:
     filtered_signals = []
     for s in all_signals:
         df_1d = _daily_df_cache.get(s["ticker"])
-        ivr_num, ivr_lbl = get_iv_rank_proxy(df_1d, s["iv_pct"])
-        s["iv_rank"] = ivr_lbl
-
-        _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
-        s["rs_vs_spy"] = rs_lbl
 
         opt_res = suggest_option_play(
             ticker=s["ticker"],
@@ -1243,64 +1722,177 @@ def main() -> None:
             signal=s["signal"],
             bos_confirm=s["bos_confirm"],
             ma_confirm=s["ma_confirm"],
-            opt_info=s["opt_info"],
             confluence_count=s.get("confluence_count", 1),
-            iv_rank=ivr_num,
+            iv_rank=None,
         )
+        opt_info = opt_res["opt_info"]
+        s["iv_pct"] = opt_info["iv_pct"]
+        s["iv_skew"] = opt_info["iv_skew"]
+        vol_m = get_vol_metrics(df_1d, s["iv_pct"])
+
+        if vol_m["iv_rank_num"] is not None and (vol_m["iv_rank_num"] >= 70.0 or vol_m["iv_rank_num"] < 30.0):
+            opt_res = suggest_option_play(
+                ticker=s["ticker"],
+                current_price=s["current_price"],
+                timeframe=s["timeframe"],
+                signal=s["signal"],
+                bos_confirm=s["bos_confirm"],
+                ma_confirm=s["ma_confirm"],
+                confluence_count=s.get("confluence_count", 1),
+                iv_rank=vol_m["iv_rank_num"],
+            )
+            opt_info = opt_res["opt_info"]
+
+        if s["iv_pct"] is not None:
+            daily_iv_to_log[s["ticker"]] = s["iv_pct"]
+
+        s["options_flow"] = opt_info["flow_str"]
+        s["exp_move_dte_pct"] = opt_info["exp_move_dte_pct"]
+        s["exp_move_src"] = opt_info["exp_move_src"]
+        s["pc_vol_ratio"] = opt_info["pc_vol_ratio"]
+        s["call_wall"] = opt_info["call_wall"]
+        s["put_wall"] = opt_info["put_wall"]
+
+        s["hv_30"] = vol_m["hv_30"]
+        s["iv_hv_ratio"] = vol_m["iv_hv_ratio"]
+        s["hv_rank_1y"] = vol_m["hv_rank_1y"]
+        s["iv_pct_rank_hist"] = _get_hist_iv_percentile(s["ticker"], s["iv_pct"])
+        s["iv_rank"] = vol_m["iv_rank"]
+
+        _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
+        s["rs_vs_spy"] = rs_lbl
+
+        dctx = get_daily_context(df_1d, s["current_price"])
+        s["atr_14_pct"] = dctx["atr_14_pct"]
+        s["ma50_pct"] = dctx["ma50_pct"]
+        s["ma200_pct"] = dctx["ma200_pct"]
+
         s["best_option_play"] = opt_res["play_text"]
+        s["opt_structure"] = opt_res["opt_structure"]
+        s["opt_exp"] = opt_res["opt_exp"]
+        s["opt_dte"] = opt_res["dte"]
+        s["opt_type"] = opt_res["opt_type"]
+        s["opt_long_strike"] = opt_res["opt_long_strike"]
+        s["opt_short_strike"] = opt_res["opt_short_strike"]
+        s["opt_bid"] = opt_res["opt_bid"]
+        s["opt_ask"] = opt_res["opt_ask"]
+        s["opt_mid"] = opt_res["opt_mid"]
+        s["opt_vol"] = opt_res["opt_vol"]
+        s["short_leg_oi"] = opt_res["short_leg_oi"]
+        s["short_leg_vol"] = opt_res["short_leg_vol"]
+        s["short_leg_bid"] = opt_res["short_leg_bid"]
+        s["short_leg_ask"] = opt_res["short_leg_ask"]
+        s["short_leg_spread_pct"] = opt_res["short_leg_spread_pct"]
+        s["max_profit"] = opt_res["max_profit"]
+        s["debit_rr_ratio"] = opt_res["debit_rr_ratio"]
+        s["wide_leg"] = opt_res["wide_leg"]
         s["be_pct"] = opt_res["be_pct"]
+        s["be_vs_exp_dte"] = opt_res["be_vs_exp_dte"]
+        s["be_in_atrs"] = (
+            round(abs(s["be_pct"]) / s["atr_14_pct"], 2)
+            if (s["be_pct"] is not None and s["atr_14_pct"] and s["atr_14_pct"] > 0)
+            else None
+        )
         s["oi"] = opt_res["oi"]
+        s["vol_oi_num"] = opt_res["vol_oi_num"]
         s["vol_oi_ratio"] = opt_res["vol_oi_ratio"]
         s["spread_pct"] = opt_res["spread_pct"]
         s["delta"] = opt_res["delta"]
+        s["gamma"] = opt_res["gamma"]
         s["theta"] = opt_res["theta"]
+        s["theta_pct_daily"] = opt_res["theta_pct_daily"]
         s["vega"] = opt_res["vega"]
         s["edge_check"] = opt_res["edge_check"]
 
-        if HIDE_ILLIQUID_PLAYS and ("Wide Sprd!" in s["best_option_play"] or "Low OI!" in s["best_option_play"]):
+        bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!")
+        if HIDE_ILLIQUID_PLAYS and (not opt_res["is_liquid_valid"] or any(m in s["best_option_play"] for m in bad_markers)):
             continue
 
-        sr_lbl, nearest_sr = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
+        sr_lbl, nearest_sr, dist_to_sr_pct = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
         s["sr_check"] = sr_lbl
+        s["sr_price"] = nearest_sr
+        s["dist_to_sr_pct"] = dist_to_sr_pct
 
         lvl = compute_trade_levels(
             s["current_price"],
-            s["pivot_2_price"],
+            s["p2_price"],
             s["direction"],
             df_1d,
             nearest_sr,
-            s["opt_info"].get("exp_pct"),
+            opt_info.get("exp_move_dte_pct"),
             opt_res["dte"],
             s["iv_pct"],
         )
         s.update(lvl)
 
-        earn_str, earn_in_dte = get_earnings_info(s["ticker"], s["current_price"], opt_res["dte"])
-        s["earnings_info"] = earn_str
-        s["earn_in_dte"] = earn_in_dte
+        earn = opt_res["earn_info"]
+        s["earnings_info"] = earn["summary"]
+        s["earn_in_dte"] = earn["earn_in_dte"]
+        s["days_to_earnings"] = earn["days_to_earnings"]
+        s["earn_buffer_days"] = earn["earn_buffer_days"]
+        s["days_to_ex_div"] = earn["days_to_ex_div"]
+        s["short_pct_float"] = get_short_pct_float(s["ticker"])
+
         s["mkt_trend"] = mkt_trend
         s["sector_trend"] = get_sector_trend(s["ticker"])
+        s["vix_level"] = vix_level
+        s["vix_5d_chg_pct"] = vix_5d_chg_pct
         s["quote_status"] = quote_status
+        s["market_open"] = market_open
         s["score"] = compute_score(s)
         s["scanned_at"] = now_utc
 
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
-        s["is_new"] = sig_id not in seen
-        filtered_signals.append(s)
-        if s["is_new"]:
+        if sig_id not in seen:
+            s["is_new"] = True
+            s["first_seen_price"] = s["current_price"]
+            s["pct_since_signal"] = 0.0
+            seen[sig_id] = {"first_seen_at": now_utc, "first_seen_price": s["current_price"]}
+            seen_dirty = True
             new_signals.append(s)
-            seen.add(sig_id)
+        else:
+            s["is_new"] = False
+            meta = seen.get(sig_id, {})
+            fsp = _safe_float(meta.get("first_seen_price"), None)
+            if fsp is None:
+                fsp = s["current_price"]
+                seen[sig_id] = {"first_seen_at": meta.get("first_seen_at") or now_utc, "first_seen_price": fsp}
+                seen_dirty = True
+            s["first_seen_price"] = round(fsp, 2)
+            s["pct_since_signal"] = round(((s["current_price"] - fsp) / fsp) * 100.0, 2) if fsp > 0 else 0.0
+
+        filtered_signals.append(s)
+
+    _append_iv_log(daily_iv_to_log)
 
     cols = [
+        # Core ranking & technical setup
         "score", "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "ma_confirm", "wick_confirm", "sr_check", "vol_confirm",
         "iv_rank", "rs_vs_spy",
+        # Targets & R:R
         "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob", "rr_ratio",
+        # Play summary & context
         "vol_oi_ratio", "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
+        # Core options numerics (v3 compatible)
         "iv_pct", "iv_skew", "be_pct", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
         "quote_status", "scanned_at", "is_new",
+        # New analytical & pricing fields
+        "hv_30", "iv_hv_ratio", "hv_rank_1y", "iv_pct_rank_hist",
+        "exp_move_dte_pct", "exp_move_src", "be_vs_exp_dte",
+        "opt_structure", "opt_exp", "opt_dte", "opt_type", "opt_long_strike", "opt_short_strike",
+        "opt_bid", "opt_ask", "opt_mid", "opt_vol", "vol_oi_num",
+        "short_leg_oi", "short_leg_vol", "short_leg_bid", "short_leg_ask", "short_leg_spread_pct",
+        "max_profit", "debit_rr_ratio", "wide_leg",
+        "gamma", "theta_pct_daily",
+        "p2_price", "bos_level", "sr_price", "dist_to_sr_pct", "atr_14_pct", "be_in_atrs",
+        "first_seen_price", "pct_since_signal", "div_rsi_delta", "pivot_bars_apart", "rvol", "p2_vol_ratio",
+        "days_to_earnings", "earn_buffer_days", "days_to_ex_div", "market_open",
+        "vix_level", "vix_5d_chg_pct", "ma50_pct", "ma200_pct", "short_pct_float",
+        "bt_n", "bt_win_pct", "bt_avg_ret_pct", "bt_horizon_bars",
+        "pc_vol_ratio", "call_wall", "put_wall",
     ]
     if filtered_signals:
         df_out = pd.DataFrame(filtered_signals).sort_values(
@@ -1310,33 +1902,36 @@ def main() -> None:
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "ticker", "timeframe", "signal", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob", "rr_ratio", "is_new"]
+                ["score", "ticker", "timeframe", "signal", "opt_dte", "theta_pct_daily", "be_vs_exp_dte", "earn_buffer_days", "target_1", "rr_ratio", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
         print("No qualifying liquid RSI divergences found.")
 
+    if seen_dirty:
+        save_seen(seen)
+
     if new_signals:
         new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
         lines = [
-            f"RSI Multi-TF Scanner v3 ({now_utc}) — Quote Status: {quote_status}",
-            f"Market Trend: {mkt_trend}\n",
+            f"RSI Multi-TF Scanner v4 ({now_utc}) — Quote Status: {quote_status} (market_open={market_open})",
+            f"Market Trend: {mkt_trend} | VIX: {vix_level} (5d: {vix_5d_chg_pct}%)\n",
         ]
         for s in new_signals:
             lines.append(
                 f"[{s['score']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
+                f"IV/HV: {s['iv_hv_ratio']} | IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
                 f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}) | "
                 f"T2 ${s['target_2']} ({s['t2_prob']}) | T3 ${s['target_3']} ({s['t3_prob']}) | "
-                f"R:R: {s['rr_ratio']} | Vol/OI: {s['vol_oi_ratio']} | "
+                f"R:R {s['rr_ratio']} | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
+                f"EarnBuf {s['earn_buffer_days']}d | Vol/OI {s['vol_oi_ratio']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
-            subject=f"RSI v3 Alert: {len(new_signals)} New Liquid Setup(s) (Top Score {new_signals[0]['score']})",
+            subject=f"RSI v4 Alert: {len(new_signals)} New Liquid Setup(s) (Top Score {new_signals[0]['score']})",
             body="\n".join(lines),
         )
-        save_seen(seen)
     else:
         print("EMAIL DEBUG: 0 new signals this run — no email sent.")
 
