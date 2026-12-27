@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import smtplib
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -39,11 +40,36 @@ MA_SLOW = 9
 MAX_DAYS_AFTER_P2 = 10.0   # For 30M, 1H, 2H, 4H, 1D
 MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 
+# Target Days To Expiration (DTE) mapped to each timeframe
+TF_TARGET_DTE = {
+    "15M": 5,
+    "30M": 7,
+    "45M": 10,
+    "1H": 17,
+    "2H": 25,
+    "4H": 38,
+    "1D": 52,
+    "1W": 120,
+}
+
+TF_DTE_LABEL = {
+    "15M": "3-7 DTE",
+    "30M": "5-10 DTE",
+    "45M": "7-14 DTE",
+    "1H": "14-21 DTE",
+    "2H": "21-30 DTE",
+    "4H": "30-45 DTE",
+    "1D": "45-60 DTE",
+    "1W": "90-180 DTE",
+}
+
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
 
 _options_cache: dict[str, str] = {}
+_chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
+_expiries_cache: dict[str, tuple[str, ...]] = {}
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -150,26 +176,60 @@ def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) ->
     return f"NEUTRAL (RVOL {rvol:.1f}x)"
 
 
+def _get_expiries(ticker: str) -> tuple[str, ...]:
+    if ticker in _expiries_cache:
+        return _expiries_cache[ticker]
+    try:
+        exps = yf.Ticker(ticker).options or ()
+    except Exception:
+        exps = ()
+    _expiries_cache[ticker] = exps
+    return exps
+
+
+def _get_chain(ticker: str, expiry: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    key = (ticker, expiry)
+    if key in _chain_cache:
+        return _chain_cache[key]
+    try:
+        ch = yf.Ticker(ticker).option_chain(expiry)
+        res = (ch.calls.copy(), ch.puts.copy())
+    except Exception:
+        res = (pd.DataFrame(), pd.DataFrame())
+    _chain_cache[key] = res
+    return res
+
+
+def _mid_price(row: pd.Series) -> float:
+    bid = float(row.get("bid", 0.0) or 0.0)
+    ask = float(row.get("ask", 0.0) or 0.0)
+    last = float(row.get("lastPrice", 0.0) or 0.0)
+    if bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    return last
+
+
+def _fmt_strike(strike: float) -> str:
+    return f"${strike:.0f}" if strike == int(strike) else f"${strike:.2f}"
+
+
 def get_options_projection(ticker: str, current_price: float, direction: str) -> str:
     """Pulls nearest-expiry major call/put strikes, ATM expected move, IV, and flow alignment."""
     cache_key = f"{ticker}_{direction}"
     if cache_key in _options_cache:
         return _options_cache[cache_key]
 
+    expiries = _get_expiries(ticker)
+    if not expiries:
+        _options_cache[cache_key] = "N/A (No Options)"
+        return _options_cache[cache_key]
+
+    calls, puts = _get_chain(ticker, expiries[0])
+    if calls.empty or puts.empty:
+        _options_cache[cache_key] = "N/A"
+        return _options_cache[cache_key]
+
     try:
-        tk = yf.Ticker(ticker)
-        expiries = tk.options
-        if not expiries:
-            _options_cache[cache_key] = "N/A (No Options)"
-            return _options_cache[cache_key]
-
-        chain = tk.option_chain(expiries[0])
-        calls = chain.calls.copy()
-        puts = chain.puts.copy()
-        if calls.empty or puts.empty:
-            _options_cache[cache_key] = "N/A"
-            return _options_cache[cache_key]
-
         calls["volume"] = calls["volume"].fillna(0)
         puts["volume"] = puts["volume"].fillna(0)
 
@@ -182,16 +242,14 @@ def get_options_projection(ticker: str, current_price: float, direction: str) ->
         top_call_strike = float(calls.sort_values(c_col, ascending=False).iloc[0]["strike"])
         top_put_strike = float(puts.sort_values(p_col, ascending=False).iloc[0]["strike"])
 
-        atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]]
-        atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]]
+        atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+        atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]].iloc[0]
 
-        call_iv = float(atm_call["impliedVolatility"].values[0]) * 100.0
-        put_iv = float(atm_put["impliedVolatility"].values[0]) * 100.0
+        call_iv = float(atm_call["impliedVolatility"]) * 100.0
+        put_iv = float(atm_put["impliedVolatility"]) * 100.0
         atm_iv = (call_iv + put_iv) / 2.0
 
-        call_mid = float((atm_call["bid"].values[0] + atm_call["ask"].values[0]) / 2.0) or float(atm_call["lastPrice"].values[0])
-        put_mid = float((atm_put["bid"].values[0] + atm_put["ask"].values[0]) / 2.0) or float(atm_put["lastPrice"].values[0])
-        exp_move = call_mid + put_mid
+        exp_move = _mid_price(atm_call) + _mid_price(atm_put)
         exp_pct = (exp_move / current_price) * 100.0 if current_price > 0 else 0.0
 
         if direction == "bear":
@@ -211,13 +269,139 @@ def get_options_projection(ticker: str, current_price: float, direction: str) ->
 
         summary = (
             f"{align} | IV {atm_iv:.1f}% | Exp ±${exp_move:.2f} (±{exp_pct:.1f}%) | "
-            f"P/C Vol {pc_vol:.2f} | C:${top_call_strike:.0f} / P:${top_put_strike:.0f}"
+            f"P/C Vol {pc_vol:.2f} | C:{_fmt_strike(top_call_strike)} / P:{_fmt_strike(top_put_strike)}"
         )
         _options_cache[cache_key] = summary
         return summary
     except Exception:
         _options_cache[cache_key] = "N/A"
         return _options_cache[cache_key]
+
+
+def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int) -> tuple[str, int]:
+    """Returns (expiry_date_str, actual_dte) closest to target_dte."""
+    today = datetime.now(timezone.utc).date()
+    best_exp = expiries[0]
+    best_dte = max(0, (datetime.strptime(best_exp, "%Y-%m-%d").date() - today).days)
+    best_diff = abs(best_dte - target_dte)
+
+    for exp in expiries[1:]:
+        dte = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
+        if dte < 1:
+            continue
+        diff = abs(dte - target_dte)
+        if diff < best_diff:
+            best_diff = diff
+            best_exp = exp
+            best_dte = dte
+    return best_exp, best_dte
+
+
+def suggest_option_play(
+    ticker: str,
+    current_price: float,
+    timeframe: str,
+    signal: str,
+    bos_confirm: str,
+    ma_confirm: str,
+    options_flow: str,
+    confluence_count: int = 1,
+) -> str:
+    """Recommends an exact contract (expiry, strike, mid-price & $/contract) aligned with IV and timeframe."""
+    if "N/A (No Options)" in options_flow or options_flow == "N/A":
+        return "SPOT / SHARES ONLY (No Options)"
+
+    expiries = _get_expiries(ticker)
+    if not expiries:
+        return "SPOT / SHARES ONLY (No Options)"
+
+    is_bull = "BULLISH" in signal
+    opt_char = "C" if is_bull else "P"
+    opt_type = "Call" if is_bull else "Put"
+    target_dte = TF_TARGET_DTE.get(timeframe, 38)
+    dte_label = TF_DTE_LABEL.get(timeframe, "30-45 DTE")
+    expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte)
+
+    # Parse ATM IV % from options_flow string (e.g., "IV 19.4%")
+    iv_match = re.search(r"IV\s+([\d.]+)%", options_flow)
+    iv = float(iv_match.group(1)) if iv_match else None
+
+    bos_ok = bos_confirm.startswith("CONFIRMED")
+    ma_ok = "(YES)" in ma_confirm
+    aligned = "ALIGNED" in options_flow
+    against = "AGAINST" in options_flow
+
+    calls, puts = _get_chain(ticker, expiry)
+    df_opt = calls if is_bull else puts
+    if df_opt.empty:
+        return f"{opt_type} ({expiry}, {actual_dte} DTE) — chain unavailable"
+
+    df_opt = df_opt.sort_values("strike").reset_index(drop=True)
+    strikes = df_opt["strike"].to_numpy()
+    atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
+
+    # 1. Not confirmed yet -> give target contract to watch, don't burn theta yet
+    if not bos_ok and not ma_ok:
+        atm_row = df_opt.iloc[atm_idx]
+        atm_px = _mid_price(atm_row)
+        return (
+            f"WAIT (Need BOS/MA) | Watch {expiry} {_fmt_strike(float(atm_row['strike']))}{opt_char} "
+            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct, {actual_dte} DTE)"
+        )
+
+    # 2. Options flow is actively fighting the divergence
+    if against:
+        return f"CAUTION (Flow Against) | Shares or Wait ({dte_label})"
+
+    prefix = "" if (bos_ok and ma_ok) else "EARLY: "
+    conv = " (High Conv.)" if (bos_ok and ma_ok and aligned and confluence_count >= 2) else ""
+
+    # Helper to pick an ITM single leg (~1-2 strikes ITM)
+    def single_itm_text() -> str:
+        if is_bull:
+            idx = max(0, atm_idx - 1)
+        else:
+            idx = min(len(df_opt) - 1, atm_idx + 1)
+        row = df_opt.iloc[idx]
+        px = _mid_price(row)
+        return (
+            f"{prefix}Buy {expiry} {_fmt_strike(float(row['strike']))}{opt_char} "
+            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {actual_dte} DTE{conv}"
+        )
+
+    # Helper to pick a vertical debit spread (~ATM long leg, ~5% OTM short leg)
+    def debit_spread_text() -> str:
+        long_row = df_opt.iloc[atm_idx]
+        long_strike = float(long_row["strike"])
+        target_short = current_price * (1.05 if is_bull else 0.95)
+        if is_bull:
+            candidates = df_opt[df_opt["strike"] > long_strike]
+            if candidates.empty:
+                return single_itm_text()
+            short_row = candidates.iloc[(candidates["strike"] - target_short).abs().argsort()[:1]].iloc[0]
+        else:
+            candidates = df_opt[df_opt["strike"] < long_strike]
+            if candidates.empty:
+                return single_itm_text()
+            short_row = candidates.iloc[(candidates["strike"] - target_short).abs().argsort()[:1]].iloc[0]
+
+        short_strike = float(short_row["strike"])
+        width = abs(short_strike - long_strike)
+        debit = max(0.01, _mid_price(long_row) - _mid_price(short_row))
+        max_profit = max(0.0, width - debit)
+        return (
+            f"{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
+            f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
+            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {actual_dte} DTE{conv}"
+        )
+
+    if iv is None or iv < 20.0:
+        return single_itm_text()
+    if iv < 40.0:
+        return single_itm_text() if aligned else debit_spread_text()
+    if iv < 60.0:
+        return f"{debit_spread_text()} [Cap IV]"
+    return f"High IV ({iv:.0f}%): Shares or {debit_spread_text()}"
 
 
 def format_age_label(days_ago: float, timeframe: str) -> str:
@@ -415,6 +599,16 @@ def main() -> None:
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     for s in all_signals:
+        s["best_option_play"] = suggest_option_play(
+            ticker=s["ticker"],
+            current_price=s["current_price"],
+            timeframe=s["timeframe"],
+            signal=s["signal"],
+            bos_confirm=s["bos_confirm"],
+            ma_confirm=s["ma_confirm"],
+            options_flow=s["options_flow"],
+            confluence_count=s.get("confluence_count", 1),
+        )
         s["scanned_at"] = now_utc
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
         s["is_new"] = sig_id not in seen
@@ -424,7 +618,8 @@ def main() -> None:
 
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence",
-        "bos_confirm", "vol_confirm", "options_flow", "ma_confirm", "pct_from_p2",
+        "bos_confirm", "vol_confirm", "options_flow", "best_option_play",
+        "ma_confirm", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
         "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
@@ -437,7 +632,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "best_option_play", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -451,7 +646,8 @@ def main() -> None:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
-                f"Opts: {s['options_flow']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"Opts: {s['options_flow']} | Play: {s['best_option_play']} | "
+                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['age_label']})"
             )
