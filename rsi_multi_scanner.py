@@ -86,21 +86,23 @@ RISK_FREE_RATE = 0.04
 
 # Liquidity, Quote-Sanity, Rate-Limit & Backtest guardrails
 MAX_SPREAD_PCT = 10.0
+MAX_NET_SPREAD_SLIPPAGE_PCT = 10.0 # Flags combined debit spread slippage > 10%
+MIN_POP_PCT = 35.0                 # Flags setups with POP < 35% as "Low POP" in edge_check
 MIN_OPEN_INTEREST = 100
-MIN_OPTION_MID = 0.05          # Blocks $0.02 stub spreads / penny quotes
-INTRINSIC_TOL = 0.02           # Rejects quotes below intrinsic value (minus 2c rounding)
-WALL_MAX_PCT_FROM_SPOT = 0.15  # Restricts call/put walls & flow to +/-15% of spot
-MAX_SKEW_LEG_SPREAD_PCT = 50.0 # Rejects stale IV skew & poisoned ATM straddles
+MIN_OPTION_MID = 0.05              # Blocks $0.02 stub spreads / penny quotes
+INTRINSIC_TOL = 0.02               # Rejects quotes below intrinsic value (minus 2c rounding)
+WALL_MAX_PCT_FROM_SPOT = 0.15      # Restricts call/put walls & flow to +/-15% of spot
+MAX_SKEW_LEG_SPREAD_PCT = 50.0     # Rejects stale IV skew & poisoned ATM straddles
 MIN_IV_PCT = 1.0
 MAX_IV_PCT = 400.0
-MIN_DTE_FLOOR = 21             # Protects against heavy <21 DTE theta bleed
-MIN_EARN_BUFFER_DAYS = 7       # Flags expiries <= 7d before earnings as [TIGHT!]
-MIN_BACKTEST_SAMPLES = 10      # Suppresses misleading win % when n < 10
-MIN_IV_LOG_DAYS = 20           # Min logged days before reporting true IV percentile
-HIDE_ILLIQUID_PLAYS = True     # Drops Wide Sprd / Low OI / Bad Quote / Stub rows
-FETCH_SHORT_INTEREST = True    # Fetches .info shortPercentOfFloat only for active signal tickers
-REQUEST_SLEEP_SEC = 0.35       # Throttle guard between tickers
-RETRY_SLEEP_SEC = 2.0          # Wait before retrying a failed/empty options call
+MIN_DTE_FLOOR = 21                 # Protects against heavy <21 DTE theta bleed
+MIN_EARN_BUFFER_DAYS = 7           # Flags expiries <= 7d before earnings as [TIGHT!]
+MIN_BACKTEST_SAMPLES = 10          # Suppresses misleading win % when n < 10
+MIN_IV_LOG_DAYS = 20               # Min logged days before reporting true IV percentile
+HIDE_ILLIQUID_PLAYS = True         # Drops Wide Sprd / Low OI / Bad Quote / Stub rows
+FETCH_SHORT_INTEREST = True        # Fetches .info shortPercentOfFloat only for active signal tickers
+REQUEST_SLEEP_SEC = 0.35           # Throttle guard between tickers
+RETRY_SLEEP_SEC = 2.0              # Wait before retrying a failed/empty options call
 
 BACKTEST_FWD_BARS = {
     "30M": 12,
@@ -1117,10 +1119,16 @@ def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int, min_dte: in
     return eligible[0][0], eligible[0][1]
 
 
-def _edge_check_info(be_pct: float | None, exp_move_dte_pct: float | None) -> tuple[str, float | None]:
+def _edge_check_info(
+    be_pct: float | None,
+    exp_move_dte_pct: float | None,
+    pop_approx: float | None = None,
+) -> tuple[str, float | None]:
     if be_pct is None or exp_move_dte_pct is None or exp_move_dte_pct <= 0:
         return "N/A", None
     ratio = abs(be_pct) / exp_move_dte_pct
+    if pop_approx is not None and pop_approx < MIN_POP_PCT:
+        return "Low POP", round(ratio, 2)
     if ratio <= 0.80:
         return "Realistic", round(ratio, 2)
     if ratio <= 1.05:
@@ -1260,7 +1268,7 @@ def suggest_option_play(
         be = strike + px if is_bull else strike - px
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and px > 0 else None
         pop_approx = _calc_pop_approx(current_price, be, T, leg_iv, opt_type) if px > 0 else None
-        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx)
         vol_oi_num, vol_oi_lbl = _vol_oi(m["vol"], m["oi"])
 
         is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok and earn_safe)
@@ -1342,10 +1350,11 @@ def suggest_option_play(
         if debit >= MIN_OPTION_MID and ml["ask"] > 0 and ms["bid"] > 0:
             nat_debit = ml["ask"] - ms["bid"]
             net_spread_slippage_pct = round(((nat_debit - debit) / debit) * 100.0, 1)
+            if net_spread_slippage_pct > MAX_NET_SPREAD_SLIPPAGE_PCT:
+                spread_flags.append(f"High Slip {net_spread_slippage_pct:.1f}%!")
 
         be = long_strike + debit if is_bull else long_strike - debit
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and debit > 0 else None
-        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
 
         ls, ss = ml["spread_pct"], ms["spread_pct"]
         if ls is not None and ss is not None:
@@ -1368,6 +1377,7 @@ def suggest_option_play(
         net_g = {k: _clean_zero(gl[k] - gs[k], 1e-5) for k in gl}
         theta_pct_daily = (abs(net_g["theta"]) / debit * 100.0) if debit >= MIN_OPTION_MID else None
         pop_approx = _calc_pop_approx(current_price, be, T, l_iv, opt_type) if debit > 0 else None
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx)
 
         is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok_all and earn_safe)
         conv = " (High Conv.)" if is_hc else ""
@@ -1500,6 +1510,10 @@ def compute_score(s: dict) -> int:
         score += 10
     elif sprd is not None and sprd <= 15.0:
         score += 4
+
+    net_slip = s.get("net_spread_slippage_pct")
+    if net_slip is not None and net_slip > MAX_NET_SPREAD_SLIPPAGE_PCT:
+        score -= 5
 
     earn_buf = s.get("earn_buffer_days")
     if earn_buf is None or earn_buf >= MIN_EARN_BUFFER_DAYS:
@@ -1960,7 +1974,7 @@ def main() -> None:
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "is_best_tf_for_ticker", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "opt_rr_to_t1", "opt_rr_to_t2", "net_spread_slippage_pct", "earnings_implied_move_pct", "is_new"]
+                ["score", "action_status", "is_best_tf_for_ticker", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "net_spread_slippage_pct", "earnings_implied_move_pct", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
@@ -1982,7 +1996,7 @@ def main() -> None:
                 f"IV/HV: {s['iv_hv_ratio']} | IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
                 f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}, Opt {s['opt_rr_to_t1']}x) | "
                 f"T2 ${s['target_2']} ({s['t2_prob']}, Opt {s['opt_rr_to_t2']}x) | T3 ${s['target_3']} ({s['t3_prob']}) | "
-                f"POP {s['pop_approx']}% | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
+                f"POP {s['pop_approx']}% ({s['edge_check']}) | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
                 f"EarnBuf {s['earn_buffer_days']}d | Vol/OI {s['vol_oi_ratio']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
