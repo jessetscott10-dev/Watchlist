@@ -211,13 +211,11 @@ def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be
     lows = find_pivots(recent["Low"], left=4, right=4, mode="low")
 
     levels = []
-    # 1. Historical daily swing highs/lows
     for idx in highs:
         levels.append((float(recent["High"].iloc[idx]), "Res"))
     for idx in lows:
         levels.append((float(recent["Low"].iloc[idx]), "Sup"))
 
-    # 2. Unfilled daily gaps
     h_arr = recent["High"].to_numpy()
     l_arr = recent["Low"].to_numpy()
     for i in range(1, len(recent)):
@@ -226,7 +224,6 @@ def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be
         elif l_arr[i] > h_arr[i - 1] and h_arr[i - 1] < current_price:
             levels.append((float(h_arr[i - 1]), "GapFill"))
 
-    # 3. Nearest round psychological number
     if current_price < 50:
         step = 5.0
     elif current_price < 200:
@@ -260,31 +257,60 @@ def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be
         return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)"
 
 
-def wick_confirmation_label(df: pd.DataFrame, direction: str) -> str:
-    """Checks the last closed bar for Hammer/Shooting Star rejection wicks or Engulfing patterns."""
+def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = None, p2: int | None = None) -> str:
+    """Checks both Pivot 2 (for liquidity sweep + rejection wick) and the last closed bar."""
     if len(df) < 3 or "Open" not in df.columns:
         return "NO"
 
+    def _is_hammer(row: pd.Series) -> bool:
+        o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+        rng = h - l
+        if rng <= 0:
+            return False
+        body = abs(c - o)
+        lower_wick = min(o, c) - l
+        return lower_wick >= max(body * 2.0, rng * 0.5) and c >= (l + rng * 0.55)
+
+    def _is_shooting_star(row: pd.Series) -> bool:
+        o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+        rng = h - l
+        if rng <= 0:
+            return False
+        body = abs(c - o)
+        upper_wick = h - max(o, c)
+        return upper_wick >= max(body * 2.0, rng * 0.5) and c <= (h - rng * 0.55)
+
+    # 1. Check Pivot 2 bar for a liquidity sweep + rejection wick
+    if p1 is not None and p2 is not None and 0 <= p1 < len(df) and 0 <= p2 < len(df):
+        r1 = df.iloc[p1]
+        r2 = df.iloc[p2]
+        if direction == "bull":
+            swept = float(r2["Low"]) < float(r1["Low"]) and float(r2["Close"]) > float(r1["Low"])
+            if swept and _is_hammer(r2):
+                return "SWEEP + HAMMER (Yes)"
+            if _is_hammer(r2):
+                return "P2 HAMMER (Yes)"
+        else:
+            swept = float(r2["High"]) > float(r1["High"]) and float(r2["Close"]) < float(r1["High"])
+            if swept and _is_shooting_star(r2):
+                return "SWEEP + STAR (Yes)"
+            if _is_shooting_star(r2):
+                return "P2 STAR (Yes)"
+
+    # 2. Check last closed bar for Hammer / Shooting Star / Engulfing
     curr = df.iloc[-1]
     prev = df.iloc[-2]
-    o, h, l, c = float(curr["Open"]), float(curr["High"]), float(curr["Low"]), float(curr["Close"])
+    o, c = float(curr["Open"]), float(curr["Close"])
     po, pc = float(prev["Open"]), float(prev["Close"])
-    rng = h - l
-    if rng <= 0:
-        return "NO"
-
-    body = abs(c - o)
-    upper_wick = h - max(o, c)
-    lower_wick = min(o, c) - l
 
     if direction == "bull":
-        if lower_wick >= max(body * 2.0, rng * 0.5) and c >= (l + rng * 0.55):
+        if _is_hammer(curr):
             return "HAMMER (Yes)"
         if (pc < po) and (c > o) and (c >= po) and (o <= pc):
             return "BULL ENGULF (Yes)"
         return "NO"
     else:
-        if upper_wick >= max(body * 2.0, rng * 0.5) and c <= (h - rng * 0.55):
+        if _is_shooting_star(curr):
             return "SHOOTING STAR (Yes)"
         if (pc > po) and (c < o) and (c <= po) and (o >= pc):
             return "BEAR ENGULF (Yes)"
@@ -766,7 +792,7 @@ def compute_score(s: dict) -> int:
     if s.get("confluence_count", 1) >= 2:
         score += 5
 
-    # Wick rejection bonus
+    # Wick / sweep rejection bonus (capped at +5)
     if "(Yes)" in s.get("wick_confirm", ""):
         score += 5
 
@@ -911,7 +937,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                         "signal": sig_label,
                         "direction": direction,
                         "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, direction),
-                        "wick_confirm": wick_confirmation_label(df, direction),
+                        "wick_confirm": wick_confirmation_label(df, direction, p1=p1, p2=p2),
                         "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                         "opt_info": opt_info,
                         "options_flow": opt_info["flow_str"],
@@ -1080,7 +1106,7 @@ def main() -> None:
     if new_signals:
         new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
         lines = [
-            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, S/R + Wick Enabled",
+            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, S/R + Sweep/Wick Enabled",
             f"Market Trend: {mkt_trend}\n",
         ]
         for s in new_signals:
