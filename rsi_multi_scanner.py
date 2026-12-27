@@ -44,6 +44,9 @@ MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 # Risk-free rate assumption for Black-Scholes Greeks
 RISK_FREE_RATE = 0.04
 
+# Liquidity threshold: flag options with bid/ask spread wider than this %
+MAX_SPREAD_PCT = 10.0
+
 # How many bars forward to measure each historical divergence's outcome
 BACKTEST_FWD_BARS = {
     "15M": 16,  # ~4 hours forward
@@ -267,12 +270,26 @@ def _mid_price(row: pd.Series) -> float:
     return last
 
 
+def _spread_info(row: pd.Series) -> tuple[float | None, str]:
+    """Returns (spread_pct, formatted_label) to check option liquidity."""
+    bid = float(row.get("bid", 0.0) or 0.0)
+    ask = float(row.get("ask", 0.0) or 0.0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return None, "Sprd N/A"
+    mid = (bid + ask) / 2.0
+    if mid <= 0:
+        return None, "Sprd N/A"
+    sprd_pct = ((ask - bid) / mid) * 100.0
+    flag = " [Wide Sprd!]" if sprd_pct > MAX_SPREAD_PCT else ""
+    return sprd_pct, f"Sprd {sprd_pct:.1f}%{flag}"
+
+
 def _fmt_strike(strike: float) -> str:
     return f"${strike:.0f}" if strike == int(strike) else f"${strike:.2f}"
 
 
 def get_options_projection(ticker: str, current_price: float, direction: str) -> str:
-    """Pulls nearest-expiry major call/put strikes, ATM expected move, IV, and flow alignment."""
+    """Pulls nearest-expiry major call/put strikes, ATM expected move, IV, IV Skew, and flow alignment."""
     cache_key = f"{ticker}_{direction}"
     if cache_key in _options_cache:
         return _options_cache[cache_key]
@@ -306,6 +323,7 @@ def get_options_projection(ticker: str, current_price: float, direction: str) ->
         call_iv = float(atm_call["impliedVolatility"]) * 100.0
         put_iv = float(atm_put["impliedVolatility"]) * 100.0
         atm_iv = (call_iv + put_iv) / 2.0
+        iv_skew = put_iv - call_iv  # Positive = puts priced higher than calls (bearish hedge/fear)
 
         exp_move = _mid_price(atm_call) + _mid_price(atm_put)
         exp_pct = (exp_move / current_price) * 100.0 if current_price > 0 else 0.0
@@ -326,7 +344,7 @@ def get_options_projection(ticker: str, current_price: float, direction: str) ->
                 align = "MIXED"
 
         summary = (
-            f"{align} | IV {atm_iv:.1f}% | Exp ±${exp_move:.2f} (±{exp_pct:.1f}%) | "
+            f"{align} | IV {atm_iv:.1f}% (Skew {iv_skew:+.1f}%) | Exp ±${exp_move:.2f} (±{exp_pct:.1f}%) | "
             f"P/C Vol {pc_vol:.2f} | C:{_fmt_strike(top_call_strike)} / P:{_fmt_strike(top_put_strike)}"
         )
         _options_cache[cache_key] = summary
@@ -365,7 +383,7 @@ def suggest_option_play(
     options_flow: str,
     confluence_count: int = 1,
 ) -> str:
-    """Recommends an exact contract (expiry, strike, mid-price, $/contract, and Greeks) aligned with IV and timeframe."""
+    """Recommends an exact contract (expiry, strike, mid-price, $/contract, Greeks, and Bid/Ask Spread %)."""
     if "N/A (No Options)" in options_flow or options_flow == "N/A":
         return "SPOT / SHARES ONLY (No Options)"
 
@@ -398,16 +416,17 @@ def suggest_option_play(
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
 
-    # 1. Not confirmed yet -> give target contract to watch with Greeks
+    # 1. Not confirmed yet -> give target contract to watch with Greeks + Spread %
     if not bos_ok and not ma_ok:
         atm_row = df_opt.iloc[atm_idx]
         atm_strike = float(atm_row["strike"])
         atm_px = _mid_price(atm_row)
         atm_iv = float(atm_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_str = _fmt_greeks(bs_greeks(current_price, atm_strike, T, atm_iv, opt_type))
+        _, sprd_lbl = _spread_info(atm_row)
         return (
             f"WAIT (Need BOS/MA) | Watch {expiry} {_fmt_strike(atm_strike)}{opt_char} "
-            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct) | {g_str} | {actual_dte} DTE"
+            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct) | {sprd_lbl} | {g_str} | {actual_dte} DTE"
         )
 
     # 2. Options flow is actively fighting the divergence
@@ -427,9 +446,10 @@ def suggest_option_play(
         px = _mid_price(row)
         leg_iv = float(row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_str = _fmt_greeks(bs_greeks(current_price, strike, T, leg_iv, opt_type))
+        _, sprd_lbl = _spread_info(row)
         return (
             f"{prefix}Buy {expiry} {_fmt_strike(strike)}{opt_char} "
-            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {g_str} | {actual_dte} DTE{conv}"
+            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
         )
 
     def debit_spread_text() -> str:
@@ -452,6 +472,16 @@ def suggest_option_play(
         debit = max(0.01, _mid_price(long_row) - _mid_price(short_row))
         max_profit = max(0.0, width - debit)
 
+        long_sprd, _ = _spread_info(long_row)
+        short_sprd, _ = _spread_info(short_row)
+        valid_sprds = [s for s in (long_sprd, short_sprd) if s is not None]
+        if valid_sprds:
+            worst_sprd = max(valid_sprds)
+            flag = " [Wide Sprd!]" if worst_sprd > MAX_SPREAD_PCT else ""
+            sprd_lbl = f"MaxSprd {worst_sprd:.1f}%{flag}"
+        else:
+            sprd_lbl = "Sprd N/A"
+
         long_iv = float(long_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         short_iv = float(short_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_long = bs_greeks(current_price, long_strike, T, long_iv, opt_type)
@@ -462,7 +492,7 @@ def suggest_option_play(
         return (
             f"{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
             f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
-            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {g_str} | {actual_dte} DTE{conv}"
+            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
         )
 
     if iv is None or iv < 20.0:
