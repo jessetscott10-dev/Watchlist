@@ -86,7 +86,7 @@ RISK_FREE_RATE = 0.04
 MAX_SPREAD_PCT = 10.0
 MIN_OPEN_INTEREST = 100
 MIN_BACKTEST_SAMPLES = 3
-HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts for cleaner rankings
+HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts
 
 BACKTEST_FWD_BARS = {
     "30M": 12,
@@ -131,6 +131,7 @@ _expiries_cache: dict[str, tuple[str, ...]] = {}
 _earnings_date_cache: dict[str, date | None] = {}
 _earnings_info_cache: dict[tuple[str, int], tuple[str, bool]] = {}
 _sector_trend_cache: dict[str, str] = {}
+_daily_df_cache: dict[str, pd.DataFrame] = {}
 
 
 def _norm_cdf(x: float) -> float:
@@ -198,6 +199,96 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     if df.index.tz is not None:
         df.index = df.index.tz_convert("UTC").tz_localize(None)
     return df
+
+
+def get_sr_context(df_1d: pd.DataFrame, current_price: float, direction: str, be_pct: float | None = None) -> str:
+    """Checks nearest daily pivot S/R, unfilled gaps, and round psychological numbers."""
+    if df_1d is None or df_1d.empty or len(df_1d) < 30 or current_price <= 0:
+        return "N/A"
+
+    recent = df_1d.tail(180).copy()
+    highs = find_pivots(recent["High"], left=4, right=4, mode="high")
+    lows = find_pivots(recent["Low"], left=4, right=4, mode="low")
+
+    levels = []
+    # 1. Historical daily swing highs/lows
+    for idx in highs:
+        levels.append((float(recent["High"].iloc[idx]), "Res"))
+    for idx in lows:
+        levels.append((float(recent["Low"].iloc[idx]), "Sup"))
+
+    # 2. Unfilled daily gaps
+    h_arr = recent["High"].to_numpy()
+    l_arr = recent["Low"].to_numpy()
+    for i in range(1, len(recent)):
+        if h_arr[i] < l_arr[i - 1] and l_arr[i - 1] > current_price:
+            levels.append((float(l_arr[i - 1]), "GapFill"))
+        elif l_arr[i] > h_arr[i - 1] and h_arr[i - 1] < current_price:
+            levels.append((float(h_arr[i - 1]), "GapFill"))
+
+    # 3. Nearest round psychological number
+    if current_price < 50:
+        step = 5.0
+    elif current_price < 200:
+        step = 10.0
+    elif current_price < 500:
+        step = 25.0
+    else:
+        step = 50.0
+
+    if direction == "bull":
+        rnd = math.ceil((current_price + 0.01) / step) * step
+        levels.append((rnd, "Round"))
+        candidates = [(p, lbl) for p, lbl in levels if p > current_price * 1.003]
+        if not candidates:
+            return "CLEAR (Blue Sky)"
+        nearest_p, nearest_lbl = min(candidates, key=lambda x: x[0])
+        dist_pct = ((nearest_p - current_price) / current_price) * 100.0
+        wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
+        flag = "WALL! " if wall else "CLEAR "
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)"
+    else:
+        rnd = math.floor((current_price - 0.01) / step) * step
+        levels.append((rnd, "Round"))
+        candidates = [(p, lbl) for p, lbl in levels if p < current_price * 0.997]
+        if not candidates:
+            return "CLEAR (No Floor)"
+        nearest_p, nearest_lbl = max(candidates, key=lambda x: x[0])
+        dist_pct = ((current_price - nearest_p) / current_price) * 100.0
+        wall = (be_pct is not None and dist_pct < abs(be_pct)) or dist_pct < 1.5
+        flag = "WALL! " if wall else "CLEAR "
+        return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)"
+
+
+def wick_confirmation_label(df: pd.DataFrame, direction: str) -> str:
+    """Checks the last closed bar for Hammer/Shooting Star rejection wicks or Engulfing patterns."""
+    if len(df) < 3 or "Open" not in df.columns:
+        return "NO"
+
+    curr = df.iloc[-1]
+    prev = df.iloc[-2]
+    o, h, l, c = float(curr["Open"]), float(curr["High"]), float(curr["Low"]), float(curr["Close"])
+    po, pc = float(prev["Open"]), float(prev["Close"])
+    rng = h - l
+    if rng <= 0:
+        return "NO"
+
+    body = abs(c - o)
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+
+    if direction == "bull":
+        if lower_wick >= max(body * 2.0, rng * 0.5) and c >= (l + rng * 0.55):
+            return "HAMMER (Yes)"
+        if (pc < po) and (c > o) and (c >= po) and (o <= pc):
+            return "BULL ENGULF (Yes)"
+        return "NO"
+    else:
+        if upper_wick >= max(body * 2.0, rng * 0.5) and c <= (h - rng * 0.55):
+            return "SHOOTING STAR (Yes)"
+        if (pc > po) and (c < o) and (c <= po) and (o >= pc):
+            return "BEAR ENGULF (Yes)"
+        return "NO"
 
 
 def get_market_trend() -> str:
@@ -675,6 +766,10 @@ def compute_score(s: dict) -> int:
     if s.get("confluence_count", 1) >= 2:
         score += 5
 
+    # Wick rejection bonus
+    if "(Yes)" in s.get("wick_confirm", ""):
+        score += 5
+
     if "ALIGNED" in s["options_flow"]:
         score += 12
     elif "MIXED" in s["options_flow"]:
@@ -716,7 +811,11 @@ def compute_score(s: dict) -> int:
     if m and int(m.group(1)) >= 65:
         score += 3
 
-    return min(100, score)
+    # Penalty if major S/R, unfilled gap, or round number sits closer than breakeven
+    if s.get("sr_check", "").startswith("WALL!"):
+        score -= 10
+
+    return max(0, min(100, score))
 
 
 def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str:
@@ -810,7 +909,9 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                         "ticker": ticker,
                         "timeframe": timeframe,
                         "signal": sig_label,
+                        "direction": direction,
                         "bos_confirm": bos_confirmation_label(df, p1, p2, current_price, direction),
+                        "wick_confirm": wick_confirmation_label(df, direction),
                         "vol_confirm": vol_confirmation_label(df, p1, p2, last_idx),
                         "opt_info": opt_info,
                         "options_flow": opt_info["flow_str"],
@@ -897,6 +998,7 @@ def main() -> None:
             df_1d = yf.download(ticker, period="3y", interval="1d", progress=False, auto_adjust=False)
             if not df_1d.empty:
                 df_1d = normalize_df(df_1d)
+                _daily_df_cache[ticker] = df_1d
                 all_signals.extend(check_divergences(ticker, "1D", df_1d))
                 all_signals.extend(check_divergences(ticker, "1W", resample_ohlcv(df_1d, "W-FRI")))
         except Exception as e:
@@ -929,6 +1031,13 @@ def main() -> None:
         if HIDE_ILLIQUID_PLAYS and ("Wide Sprd!" in s["best_option_play"] or "Low OI!" in s["best_option_play"]):
             continue
 
+        s["sr_check"] = get_sr_context(
+            _daily_df_cache.get(s["ticker"]),
+            s["current_price"],
+            s["direction"],
+            s["be_pct"],
+        )
+
         earn_str, earn_in_dte = get_earnings_info(s["ticker"], s["current_price"], opt_res["dte"])
         s["earnings_info"] = earn_str
         s["earn_in_dte"] = earn_in_dte
@@ -946,8 +1055,8 @@ def main() -> None:
 
     cols = [
         "score", "ticker", "timeframe", "signal", "mtf_confluence",
-        "bos_confirm", "ma_confirm", "vol_confirm", "options_flow",
-        "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
+        "bos_confirm", "ma_confirm", "wick_confirm", "sr_check", "vol_confirm",
+        "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         "iv_pct", "iv_skew", "be_pct", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
@@ -961,7 +1070,7 @@ def main() -> None:
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "edge_check", "oi", "spread_pct", "earnings_info", "hist_win_rate", "sector_trend", "age_label", "is_new"]
+                ["score", "ticker", "timeframe", "signal", "bos_confirm", "wick_confirm", "sr_check", "edge_check", "oi", "spread_pct", "age_label", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
@@ -971,14 +1080,14 @@ def main() -> None:
     if new_signals:
         new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
         lines = [
-            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, Sorted by Score (0-100)",
+            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, S/R + Wick Enabled",
             f"Market Trend: {mkt_trend}\n",
         ]
         for s in new_signals:
             lines.append(
                 f"[{s['score']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"Sector: {s['sector_trend']} | Edge: {s['edge_check']} | "
-                f"Earn: {s['earnings_info']} | Hist: {s['hist_win_rate']} | "
+                f"Wick: {s['wick_confirm']} | S/R: {s['sr_check']} | "
+                f"Edge: {s['edge_check']} | Earn: {s['earnings_info']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
