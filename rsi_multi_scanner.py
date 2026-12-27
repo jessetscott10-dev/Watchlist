@@ -187,6 +187,16 @@ def bs_greeks(S: float, K: float, T: float, iv: float, opt_type: str = "call", r
     }
 
 
+def _calc_pop_approx(S: float, be: float, T: float, iv: float, opt_type: str = "call", r: float = RISK_FREE_RATE) -> float | None:
+    """Black-Scholes approximate probability of profit: P(S_T > BE) for calls, P(S_T < BE) for puts."""
+    if S <= 0 or be <= 0 or T <= 0 or iv <= 0:
+        return None
+    sqrt_t = math.sqrt(T)
+    d2 = (math.log(S / be) + (r - 0.5 * iv * iv) * T) / (iv * sqrt_t)
+    pop = _norm_cdf(d2) if opt_type == "call" else _norm_cdf(-d2)
+    return round(max(0.0, min(100.0, pop * 100.0)), 1)
+
+
 def _fmt_greeks(g: dict[str, float]) -> str:
     th = _clean_zero(g["theta"], 0.0005)
     v = _clean_zero(g["vega"], 0.0005)
@@ -876,6 +886,7 @@ def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> d
         "days_to_earnings": None,
         "earn_buffer_days": None,
         "days_to_ex_div": None,
+        "earnings_implied_move_pct": None,
     }
     if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
         return empty
@@ -900,6 +911,7 @@ def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> d
     in_dte = buffer_days <= 0
 
     imp_str = "Imp N/A"
+    imp_move_pct_val: float | None = None
     expiries = _get_expiries(ticker)
     post_earn_exps = [e for e in expiries if datetime.strptime(e, "%Y-%m-%d").date() >= earn_dt]
     if post_earn_exps and current_price > 0:
@@ -914,6 +926,7 @@ def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> d
                 imp_pct = (imp_move / current_price) * 100.0
                 if imp_move > 0:
                     imp_str = f"Imp ±${imp_move:.2f} (±{imp_pct:.1f}%)"
+                    imp_move_pct_val = round(imp_pct, 1)
 
     if in_dte:
         status = "[IN DTE!]"
@@ -928,6 +941,7 @@ def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> d
         "days_to_earnings": days_to_earn,
         "earn_buffer_days": buffer_days,
         "days_to_ex_div": days_to_ex_div,
+        "earnings_implied_move_pct": imp_move_pct_val,
     }
     _earnings_info_cache[cache_key] = res
     return res
@@ -942,8 +956,8 @@ def get_expiry_metrics_and_flow(
 ) -> dict:
     """
     Pulls:
-      - Call/Put flow & walls from near-term chain (filtered to live bid>0 within +/-15% of spot)
-      - ATM IV, IV skew, and expected move % strictly from SELECTED expiry (with IV*sqrt(DTE/365) fallback)
+- Call/Put flow & walls from near-term chain (filtered to live bid>0 within +/-15% of spot)
+- ATM IV, IV skew, and expected move % strictly from SELECTED expiry (with IV*sqrt(DTE/365) fallback)
     """
     empty = {
         "flow_str": "N/A (No Options)",
@@ -1132,6 +1146,7 @@ def suggest_option_play(
 
     base = {
         "play_text": "SPOT / SHARES ONLY (No Options)",
+        "action_status": "NONE",
         "opt_info": get_expiry_metrics_and_flow(ticker, current_price, direction),
         "opt_structure": "NONE",
         "opt_exp": None,
@@ -1148,11 +1163,13 @@ def suggest_option_play(
         "short_leg_bid": None,
         "short_leg_ask": None,
         "short_leg_spread_pct": None,
+        "net_spread_slippage_pct": None,
         "max_profit": None,
         "debit_rr_ratio": None,
         "wide_leg": None,
         "be_pct": None,
         "be_vs_exp_dte": None,
+        "pop_approx": None,
         "oi": None,
         "vol_oi_num": None,
         "vol_oi_ratio": "N/A",
@@ -1223,7 +1240,16 @@ def suggest_option_play(
                     return cand
         return start_idx
 
-    def populate_single(row: pd.Series, prefix: str, allow_high_conv: bool = False, note_suffix: str = "") -> dict:
+    def _resolve_status(prefix_str: str) -> str:
+        if prefix_str.startswith("WAIT"):
+            return "WAIT"
+        if prefix_str.startswith("CAUTION"):
+            return "CAUTION"
+        if prefix_str.startswith("EARLY"):
+            return "EARLY"
+        return "ACTIONABLE"
+
+    def populate_single(row: pd.Series, prefix_str: str, allow_high_conv: bool = False, note_suffix: str = "") -> dict:
         ok, flags, m = _validate_leg_quote(row, current_price, opt_type, check_liquidity=True)
         strike = m["strike"]
         px = m["mid"]
@@ -1233,6 +1259,7 @@ def suggest_option_play(
 
         be = strike + px if is_bull else strike - px
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and px > 0 else None
+        pop_approx = _calc_pop_approx(current_price, be, T, leg_iv, opt_type) if px > 0 else None
         edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
         vol_oi_num, vol_oi_lbl = _vol_oi(m["vol"], m["oi"])
 
@@ -1243,12 +1270,13 @@ def suggest_option_play(
 
         base.update({
             "play_text": (
-                f"{prefix}{expiry} {_fmt_strike(strike)}{opt_char} @ ${px:.2f} (${px * 100:.0f}/ct) | "
+                f"{prefix_str}{expiry} {_fmt_strike(strike)}{opt_char} @ ${px:.2f} (${px * 100:.0f}/ct) | "
                 f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | OI {m['oi']}/V {m['vol']} | "
                 f"{sprd_lbl} | {_fmt_greeks(g)} | {actual_dte} DTE{conv}{note_suffix}{flag_str}"
             ) if be_pct is not None else (
-                f"{prefix}{expiry} {_fmt_strike(strike)}{opt_char} — invalid quote{flag_str}"
+                f"{prefix_str}{expiry} {_fmt_strike(strike)}{opt_char} — invalid quote{flag_str}"
             ),
+            "action_status": _resolve_status(prefix_str),
             "opt_structure": "OUTRIGHT",
             "opt_type": opt_char,
             "opt_long_strike": round(strike, 2),
@@ -1258,6 +1286,7 @@ def suggest_option_play(
             "opt_vol": m["vol"],
             "be_pct": round(be_pct, 2) if be_pct is not None else None,
             "be_vs_exp_dte": be_vs_exp,
+            "pop_approx": pop_approx,
             "oi": m["oi"],
             "vol_oi_num": vol_oi_num,
             "vol_oi_ratio": vol_oi_lbl,
@@ -1272,14 +1301,14 @@ def suggest_option_play(
         })
         return base
 
-    def debit_spread_result(note_prefix: str = "", note_suffix: str = "", allow_high_conv: bool = False) -> dict:
+    def debit_spread_result(prefix_str: str = "", note_prefix: str = "", note_suffix: str = "", allow_high_conv: bool = False) -> dict:
         long_idx = _pick_best_single_idx(atm_idx)
         long_row = df_opt.iloc[long_idx]
         long_strike = float(long_row["strike"])
         target_short = current_price * (1.05 if is_bull else 0.95)
         cands = df_opt[df_opt["strike"] > long_strike] if is_bull else df_opt[df_opt["strike"] < long_strike]
         if cands.empty:
-            return populate_single(df_opt.iloc[pref_idx], f"{note_prefix}{prefix}Buy ", allow_high_conv=allow_high_conv, note_suffix=note_suffix)
+            return populate_single(df_opt.iloc[pref_idx], f"{note_prefix}{prefix_str}Buy ", allow_high_conv=allow_high_conv, note_suffix=note_suffix)
 
         cands = cands.copy()
         cands["_dist"] = (cands["strike"] - target_short).abs()
@@ -1309,6 +1338,11 @@ def suggest_option_play(
         max_profit = max(0.0, width - debit)
         debit_rr = (max_profit / debit) if debit >= MIN_OPTION_MID else None
 
+        net_spread_slippage_pct = None
+        if debit >= MIN_OPTION_MID and ml["ask"] > 0 and ms["bid"] > 0:
+            nat_debit = ml["ask"] - ms["bid"]
+            net_spread_slippage_pct = round(((nat_debit - debit) / debit) * 100.0, 1)
+
         be = long_strike + debit if is_bull else long_strike - debit
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and debit > 0 else None
         edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct)
@@ -1333,6 +1367,7 @@ def suggest_option_play(
         gs = bs_greeks(current_price, short_strike, T, s_iv, opt_type)
         net_g = {k: _clean_zero(gl[k] - gs[k], 1e-5) for k in gl}
         theta_pct_daily = (abs(net_g["theta"]) / debit * 100.0) if debit >= MIN_OPTION_MID else None
+        pop_approx = _calc_pop_approx(current_price, be, T, l_iv, opt_type) if debit > 0 else None
 
         is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok_all and earn_safe)
         conv = " (High Conv.)" if is_hc else ""
@@ -1341,15 +1376,16 @@ def suggest_option_play(
 
         base.update({
             "play_text": (
-                f"{note_prefix}{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
+                f"{note_prefix}{prefix_str}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
                 f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
                 f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | "
                 f"BE {_fmt_strike(be)} ({be_pct:+.1f}%) | "
                 f"L:OI {ml['oi']}/V {ml['vol']} S:OI {ms['oi']}/V {ms['vol']} | "
                 f"{sprd_lbl} | {_fmt_greeks(net_g)} | {actual_dte} DTE{conv}{note_suffix}{flag_str}"
             ) if be_pct is not None else (
-                f"{note_prefix}{prefix}Spread {expiry} {_fmt_strike(long_strike)}/{_fmt_strike(short_strike)}{opt_char} — invalid quote{flag_str}"
+                f"{note_prefix}{prefix_str}Spread {expiry} {_fmt_strike(long_strike)}/{_fmt_strike(short_strike)}{opt_char} — invalid quote{flag_str}"
             ),
+            "action_status": _resolve_status(prefix_str),
             "opt_structure": "DEBIT_SPREAD",
             "opt_type": opt_char,
             "opt_long_strike": round(long_strike, 2),
@@ -1363,11 +1399,13 @@ def suggest_option_play(
             "short_leg_bid": ms["bid"],
             "short_leg_ask": ms["ask"],
             "short_leg_spread_pct": ms["spread_pct"],
+            "net_spread_slippage_pct": net_spread_slippage_pct,
             "max_profit": round(max_profit, 2),
             "debit_rr_ratio": round(debit_rr, 2) if debit_rr is not None else None,
             "wide_leg": wide_leg,
             "be_pct": round(be_pct, 2) if be_pct is not None else None,
             "be_vs_exp_dte": be_vs_exp,
+            "pop_approx": pop_approx,
             "oi": min_oi,
             "vol_oi_num": vol_oi_num,
             "vol_oi_ratio": vol_oi_lbl,
@@ -1393,7 +1431,7 @@ def suggest_option_play(
     prefix = "" if (bos_ok and ma_ok) else "EARLY: "
 
     if iv_rank is not None and iv_rank >= 70.0:
-        return debit_spread_result(note_suffix=" [Rich IVR]", allow_high_conv=True)
+        return debit_spread_result(prefix_str=prefix, note_suffix=" [Rich IVR]", allow_high_conv=True)
 
     if iv is None or iv < 20.0:
         pick_idx = _pick_best_single_idx(pref_idx)
@@ -1402,10 +1440,10 @@ def suggest_option_play(
         if aligned or (iv_rank is not None and iv_rank < 30.0):
             pick_idx = _pick_best_single_idx(pref_idx)
             return populate_single(df_opt.iloc[pick_idx], f"{prefix}Buy ", allow_high_conv=True)
-        return debit_spread_result(allow_high_conv=True)
+        return debit_spread_result(prefix_str=prefix, allow_high_conv=True)
     if iv < 60.0:
-        return debit_spread_result(note_suffix=" [Cap IV]", allow_high_conv=True)
-    return debit_spread_result(note_prefix=f"High IV ({iv:.0f}%): Shares or ", allow_high_conv=True)
+        return debit_spread_result(prefix_str=prefix, note_suffix=" [Cap IV]", allow_high_conv=True)
+    return debit_spread_result(prefix_str=prefix, note_prefix=f"High IV ({iv:.0f}%): Shares or ", allow_high_conv=True)
 
 
 def compute_score(s: dict) -> int:
@@ -1768,6 +1806,7 @@ def main() -> None:
         s["ma200_pct"] = dctx["ma200_pct"]
 
         s["best_option_play"] = opt_res["play_text"]
+        s["action_status"] = opt_res["action_status"]
         s["opt_structure"] = opt_res["opt_structure"]
         s["opt_exp"] = opt_res["opt_exp"]
         s["opt_dte"] = opt_res["dte"]
@@ -1783,11 +1822,13 @@ def main() -> None:
         s["short_leg_bid"] = opt_res["short_leg_bid"]
         s["short_leg_ask"] = opt_res["short_leg_ask"]
         s["short_leg_spread_pct"] = opt_res["short_leg_spread_pct"]
+        s["net_spread_slippage_pct"] = opt_res["net_spread_slippage_pct"]
         s["max_profit"] = opt_res["max_profit"]
         s["debit_rr_ratio"] = opt_res["debit_rr_ratio"]
         s["wide_leg"] = opt_res["wide_leg"]
         s["be_pct"] = opt_res["be_pct"]
         s["be_vs_exp_dte"] = opt_res["be_vs_exp_dte"]
+        s["pop_approx"] = opt_res["pop_approx"]
         s["be_in_atrs"] = (
             round(abs(s["be_pct"]) / s["atr_14_pct"], 2)
             if (s["be_pct"] is not None and s["atr_14_pct"] and s["atr_14_pct"] > 0)
@@ -1825,12 +1866,25 @@ def main() -> None:
         )
         s.update(lvl)
 
+        # Option-level delta-adjusted R:R to Target 1 and Target 2
+        s["opt_rr_to_t1"] = None
+        s["opt_rr_to_t2"] = None
+        if s["opt_mid"] is not None and s["opt_mid"] >= MIN_OPTION_MID and s["delta"] is not None:
+            for t_key, rr_key in (("target_1", "opt_rr_to_t1"), ("target_2", "opt_rr_to_t2")):
+                t_px = s.get(t_key)
+                if t_px is not None:
+                    est_gain = (t_px - s["current_price"]) * s["delta"]
+                    if s["opt_structure"] == "DEBIT_SPREAD" and s["max_profit"] is not None:
+                        est_gain = min(est_gain, s["max_profit"])
+                    s[rr_key] = round(est_gain / s["opt_mid"], 2)
+
         earn = opt_res["earn_info"]
         s["earnings_info"] = earn["summary"]
         s["earn_in_dte"] = earn["earn_in_dte"]
         s["days_to_earnings"] = earn["days_to_earnings"]
         s["earn_buffer_days"] = earn["earn_buffer_days"]
         s["days_to_ex_div"] = earn["days_to_ex_div"]
+        s["earnings_implied_move_pct"] = earn["earnings_implied_move_pct"]
         s["short_pct_float"] = get_short_pct_float(s["ticker"])
 
         s["mkt_trend"] = mkt_trend
@@ -1867,16 +1921,18 @@ def main() -> None:
 
     cols = [
         # Core ranking & technical setup
-        "score", "ticker", "timeframe", "signal", "mtf_confluence",
+        "score", "action_status", "is_best_tf_for_ticker",
+        "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "ma_confirm", "wick_confirm", "sr_check", "vol_confirm",
         "iv_rank", "rs_vs_spy",
         # Targets & R:R
-        "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob", "rr_ratio",
+        "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob",
+        "rr_ratio", "opt_rr_to_t1", "opt_rr_to_t2",
         # Play summary & context
         "vol_oi_ratio", "options_flow", "best_option_play", "edge_check", "earnings_info", "hist_win_rate",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         # Core options numerics (v3 compatible)
-        "iv_pct", "iv_skew", "be_pct", "oi", "spread_pct",
+        "iv_pct", "iv_skew", "be_pct", "pop_approx", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
         "quote_status", "scanned_at", "is_new",
         # New analytical & pricing fields
@@ -1885,11 +1941,11 @@ def main() -> None:
         "opt_structure", "opt_exp", "opt_dte", "opt_type", "opt_long_strike", "opt_short_strike",
         "opt_bid", "opt_ask", "opt_mid", "opt_vol", "vol_oi_num",
         "short_leg_oi", "short_leg_vol", "short_leg_bid", "short_leg_ask", "short_leg_spread_pct",
-        "max_profit", "debit_rr_ratio", "wide_leg",
+        "net_spread_slippage_pct", "max_profit", "debit_rr_ratio", "wide_leg",
         "gamma", "theta_pct_daily",
         "p2_price", "bos_level", "sr_price", "dist_to_sr_pct", "atr_14_pct", "be_in_atrs",
         "first_seen_price", "pct_since_signal", "div_rsi_delta", "pivot_bars_apart", "rvol", "p2_vol_ratio",
-        "days_to_earnings", "earn_buffer_days", "days_to_ex_div", "market_open",
+        "days_to_earnings", "earn_buffer_days", "earnings_implied_move_pct", "days_to_ex_div", "market_open",
         "vix_level", "vix_5d_chg_pct", "ma50_pct", "ma200_pct", "short_pct_float",
         "bt_n", "bt_win_pct", "bt_avg_ret_pct", "bt_horizon_bars",
         "pc_vol_ratio", "call_wall", "put_wall",
@@ -1897,12 +1953,14 @@ def main() -> None:
     if filtered_signals:
         df_out = pd.DataFrame(filtered_signals).sort_values(
             by=["score", "confluence_count"], ascending=[False, False]
-        )[cols]
+        )
+        df_out["is_best_tf_for_ticker"] = ~df_out.duplicated(subset=["ticker"], keep="first")
+        df_out = df_out[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
         print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "ticker", "timeframe", "signal", "opt_dte", "theta_pct_daily", "be_vs_exp_dte", "earn_buffer_days", "target_1", "rr_ratio", "is_new"]
+                ["score", "action_status", "is_best_tf_for_ticker", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "opt_rr_to_t1", "opt_rr_to_t2", "net_spread_slippage_pct", "earnings_implied_move_pct", "is_new"]
             ].head(20).to_string(index=False)
         )
     else:
@@ -1920,11 +1978,11 @@ def main() -> None:
         ]
         for s in new_signals:
             lines.append(
-                f"[{s['score']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
+                f"[{s['score']} | {s['action_status']}] {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"IV/HV: {s['iv_hv_ratio']} | IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
-                f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}) | "
-                f"T2 ${s['target_2']} ({s['t2_prob']}) | T3 ${s['target_3']} ({s['t3_prob']}) | "
-                f"R:R {s['rr_ratio']} | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
+                f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}, Opt {s['opt_rr_to_t1']}x) | "
+                f"T2 ${s['target_2']} ({s['t2_prob']}, Opt {s['opt_rr_to_t2']}x) | T3 ${s['target_3']} ({s['t3_prob']}) | "
+                f"POP {s['pop_approx']}% | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
                 f"EarnBuf {s['earn_buffer_days']}d | Vol/OI {s['vol_oi_ratio']} | "
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
