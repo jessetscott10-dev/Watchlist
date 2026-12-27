@@ -3,6 +3,7 @@ import math
 import os
 import re
 import smtplib
+import time
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
@@ -83,12 +84,14 @@ MAX_WEEKS_AFTER_P2 = 10.0
 
 RISK_FREE_RATE = 0.04
 
-# Liquidity & Backtest guardrails
+# Liquidity, Rate-Limit & Backtest guardrails
 MAX_SPREAD_PCT = 10.0
 MIN_OPEN_INTEREST = 100
 MIN_DTE_FLOOR = 10          # Prevents 4 DTE Theta traps on intraday setups
 MIN_BACKTEST_SAMPLES = 3
 HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts
+REQUEST_SLEEP_SEC = 0.35    # Throttle guard between tickers
+RETRY_SLEEP_SEC = 2.0       # Wait before retrying a failed/empty options call
 
 BACKTEST_FWD_BARS = {
     "30M": 12,
@@ -271,7 +274,6 @@ def get_rs_vs_spy(df_1d: pd.DataFrame | None, direction: str) -> tuple[float | N
 def get_sr_context(
     df_1d: pd.DataFrame | None, current_price: float, direction: str, be_pct: float | None = None
 ) -> tuple[str, float | None]:
-    """Returns (sr_check_label, nearest_obstacle_price)."""
     if df_1d is None or df_1d.empty or len(df_1d) < 30 or current_price <= 0:
         return "N/A", None
 
@@ -334,7 +336,6 @@ def compute_trade_levels(
     nearest_sr: float | None,
     exp_pct: float | None,
 ) -> tuple[float | None, float | None, float | None]:
-    """Computes (stop_loss, target_1, rr_ratio)."""
     if current_price <= 0:
         return None, None, None
     atr = calc_atr(df_1d, 14)
@@ -358,7 +359,6 @@ def compute_trade_levels(
 
 
 def wick_confirmation_label(df: pd.DataFrame, direction: str, p1: int | None = None, p2: int | None = None) -> str:
-    """Checks both Pivot 2 (for liquidity sweep + rejection wick) and the last closed bar."""
     if len(df) < 3 or "Open" not in df.columns:
         return "NO"
 
@@ -520,25 +520,37 @@ def vol_confirmation_label(df: pd.DataFrame, p1: int, p2: int, last_idx: int) ->
 def _get_expiries(ticker: str) -> tuple[str, ...]:
     if ticker in _expiries_cache:
         return _expiries_cache[ticker]
-    try:
-        exps = yf.Ticker(ticker).options or ()
-    except Exception:
-        exps = ()
-    _expiries_cache[ticker] = exps
-    return exps
+    for attempt in range(2):
+        try:
+            exps = yf.Ticker(ticker).options or ()
+            if exps:
+                _expiries_cache[ticker] = exps
+                return exps
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(RETRY_SLEEP_SEC)
+    _expiries_cache[ticker] = ()
+    return ()
 
 
 def _get_chain(ticker: str, expiry: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     key = (ticker, expiry)
     if key in _chain_cache:
         return _chain_cache[key]
-    try:
-        ch = yf.Ticker(ticker).option_chain(expiry)
-        res = (ch.calls.copy(), ch.puts.copy())
-    except Exception:
-        res = (pd.DataFrame(), pd.DataFrame())
-    _chain_cache[key] = res
-    return res
+    for attempt in range(2):
+        try:
+            ch = yf.Ticker(ticker).option_chain(expiry)
+            calls, puts = ch.calls.copy(), ch.puts.copy()
+            if not calls.empty or not puts.empty:
+                _chain_cache[key] = (calls, puts)
+                return calls, puts
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(RETRY_SLEEP_SEC)
+    _chain_cache[key] = (pd.DataFrame(), pd.DataFrame())
+    return pd.DataFrame(), pd.DataFrame()
 
 
 def _mid_price(row: pd.Series) -> float:
@@ -884,7 +896,6 @@ def suggest_option_play(
         })
         return base
 
-    # Respect IV Rank when available to avoid overpaying for straight calls/puts
     if iv_rank is not None and iv_rank >= 70.0:
         return debit_spread_result(note_suffix=" [Rich IVR]")
 
@@ -925,18 +936,15 @@ def compute_score(s: dict) -> int:
         elif (is_bull and skew <= 3.0) or (not is_bull and skew >= 0):
             score += 4
 
-    # IV Rank bonus / penalty
     ivr_str = s.get("iv_rank", "")
     if "CHEAP" in ivr_str:
         score += 5
     elif "RICH" in ivr_str:
         score -= 5
 
-    # Unusual Vol/OI flow bonus
     if "UNUSUAL FLOW!" in s.get("vol_oi_ratio", ""):
         score += 4
 
-    # Relative Strength vs. SPY bonus
     rs_str = s.get("rs_vs_spy", "")
     if (is_bull and "Leader" in rs_str) or ((not is_bull) and "Weak" in rs_str):
         score += 5
@@ -966,7 +974,6 @@ def compute_score(s: dict) -> int:
     elif s.get("edge_check") == "Fair":
         score += 2
 
-    # Risk / Reward bonus / penalty
     rr = s.get("rr_ratio")
     if rr is not None:
         if rr >= 2.0:
@@ -1150,7 +1157,10 @@ def main() -> None:
     quote_status = get_quote_status()
     print(f"Market Trend: {mkt_trend} | Quote Status: {quote_status}\n")
 
-    for ticker in TICKERS:
+    for i, ticker in enumerate(TICKERS):
+        if i > 0:
+            time.sleep(REQUEST_SLEEP_SEC)
+
         try:
             df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
             if not df_30m.empty:
