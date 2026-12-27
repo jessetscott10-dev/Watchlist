@@ -22,6 +22,46 @@ TICKERS = [
     "REFI", "RKT", "HYG", "JNK", "DX-Y.NYB", "CVX", "MO", "COST",
 ]
 
+# Maps individual stocks to their SPDR Sector ETF for rotation/headwind checks
+SECTOR_NAMES = {
+    "XLK": "Tech",
+    "XLF": "Fin",
+    "XLV": "Health",
+    "XLE": "Energy",
+    "XLY": "ConsDisc",
+    "XLP": "Staples",
+    "XLI": "Indus",
+    "XLB": "Matls",
+    "XLC": "Comm",
+    "XLRE": "REIT",
+}
+
+TICKER_SECTOR = {
+    # Tech (XLK)
+    "AAPL": "XLK", "MSFT": "XLK", "NVDA": "XLK", "INTC": "XLK", "NOW": "XLK",
+    "AMD": "XLK", "SNDK": "XLK", "MU": "XLK", "ORCL": "XLK", "PLTR": "XLK",
+    "CRM": "XLK", "SNOW": "XLK", "ACN": "XLK", "IBM": "XLK", "ADBE": "XLK",
+    "NBIS": "XLK", "CRWV": "XLK",
+    # Comm Services (XLC)
+    "META": "XLC", "NFLX": "XLC", "GOOGL": "XLC", "TTD": "XLC", "RBLX": "XLC",
+    # Consumer Discretionary (XLY)
+    "AMZN": "XLY", "NKE": "XLY", "HD": "XLY", "MCD": "XLY", "POOL": "XLY",
+    "LULU": "XLY", "BABA": "XLY",
+    # Consumer Staples (XLP)
+    "TGT": "XLP", "CAG": "XLP", "KHC": "XLP", "CLX": "XLP", "PEP": "XLP",
+    "CELH": "XLP", "WMT": "XLP", "DEO": "XLP", "MO": "XLP", "COST": "XLP",
+    # Healthcare (XLV)
+    "UNH": "XLV", "PFE": "XLV", "MRK": "XLV", "NVO": "XLV",
+    # Financials (XLF)
+    "JPM": "XLF", "C": "XLF", "RKT": "XLF", "REFI": "XLF",
+    # Energy (XLE)
+    "NOG": "XLE", "CVX": "XLE",
+    # Industrials (XLI)
+    "RKLB": "XLI", "FDX": "XLI", "BA": "XLI", "LMT": "XLI", "DE": "XLI", "BE": "XLI",
+    # Real Estate (XLRE)
+    "IIPR": "XLRE",
+}
+
 RSI_PERIOD = 14
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
@@ -97,6 +137,7 @@ _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
 _earnings_date_cache: dict[str, date | None] = {}
 _earnings_info_cache: dict[tuple[str, int], str] = {}
+_sector_trend_cache: dict[str, str] = {}
 
 
 def _norm_cdf(x: float) -> float:
@@ -202,6 +243,41 @@ def get_market_trend() -> str:
         return f"MIXED (SPY ${px:.2f})"
     except Exception:
         return "UNKNOWN"
+
+
+def get_sector_trend(ticker: str) -> str:
+    """Checks the ticker's mapped SPDR sector ETF vs its 5MA and 9MA (cached once per sector ETF)."""
+    etf = TICKER_SECTOR.get(ticker)
+    if not etf:
+        if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
+            return "N/A (ETF/Crypto)"
+        return "N/A"
+
+    if etf in _sector_trend_cache:
+        return _sector_trend_cache[etf]
+
+    name = SECTOR_NAMES.get(etf, etf)
+    try:
+        df_sec = yf.download(etf, period="2mo", interval="1d", progress=False, auto_adjust=False)
+        if df_sec.empty or len(df_sec) < MA_SLOW + 1:
+            res = f"{etf} ({name}) UNKNOWN"
+        else:
+            df_sec = normalize_df(df_sec)
+            close = df_sec["Close"]
+            ma5 = float(close.rolling(MA_FAST).mean().iloc[-1])
+            ma9 = float(close.rolling(MA_SLOW).mean().iloc[-1])
+            px = float(close.iloc[-1])
+            if px > ma5 and px > ma9:
+                res = f"{etf} ({name}) BULLISH"
+            elif px < ma5 and px < ma9:
+                res = f"{etf} ({name}) BEARISH"
+            else:
+                res = f"{etf} ({name}) MIXED"
+    except Exception:
+        res = f"{etf} ({name}) UNKNOWN"
+
+    _sector_trend_cache[etf] = res
+    return res
 
 
 def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) -> str:
@@ -894,6 +970,7 @@ def main() -> None:
         s["best_option_play"] = play_text
         s["earnings_info"] = get_earnings_info(s["ticker"], s["current_price"], contract_dte)
         s["mkt_trend"] = mkt_trend
+        s["sector_trend"] = get_sector_trend(s["ticker"])
         s["scanned_at"] = now_utc
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
         s["is_new"] = sig_id not in seen
@@ -904,8 +981,8 @@ def main() -> None:
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "vol_confirm", "options_flow", "best_option_play",
-        "earnings_info", "hist_win_rate", "ma_confirm", "mkt_trend", "pct_from_p2",
-        "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
+        "earnings_info", "hist_win_rate", "ma_confirm", "mkt_trend", "sector_trend",
+        "pct_from_p2", "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
         "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
     ]
@@ -917,7 +994,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "options_flow", "best_option_play", "earnings_info", "hist_win_rate", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "options_flow", "best_option_play", "earnings_info", "hist_win_rate", "ma_confirm", "sector_trend", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -933,7 +1010,7 @@ def main() -> None:
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
-                f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
+                f"Sector: {s['sector_trend']} | BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
                 f"Opts: {s['options_flow']} | Play: {s['best_option_play']} | "
                 f"Earn: {s['earnings_info']} | Hist: {s['hist_win_rate']} | "
                 f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
