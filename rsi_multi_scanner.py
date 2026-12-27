@@ -86,7 +86,7 @@ RISK_FREE_RATE = 0.04
 MAX_SPREAD_PCT = 10.0
 MIN_OPEN_INTEREST = 100
 MIN_BACKTEST_SAMPLES = 3
-HIDE_ILLIQUID_PLAYS = False  # Set True to drop Wide Sprd / Low OI rows from CSV completely
+HIDE_ILLIQUID_PLAYS = True  # Drops Wide Sprd / Low OI rows from CSV & alerts for cleaner rankings
 
 BACKTEST_FWD_BARS = {
     "30M": 12,
@@ -118,6 +118,7 @@ TF_DTE_LABEL = {
 NO_EARNINGS_TICKERS = {
     "QQQ", "IWM", "SPY", "XLE", "XLF", "TLT", "DIA", "REMX", "GLD", "SLV",
     "USO", "SPCX", "HYG", "JNK", "BTC-USD", "ETH-USD", "SOL-USD", "^VIX", "DX-Y.NYB",
+    "IBIT", "SMH",
 }
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
@@ -516,7 +517,6 @@ def suggest_option_play(
     opt_info: dict,
     confluence_count: int = 1,
 ) -> dict:
-    """Returns dict with formatted play text + numeric fields for spreadsheet sorting & scoring."""
     target_dte = TF_TARGET_DTE.get(timeframe, 38)
     base = {
         "play_text": "SPOT / SHARES ONLY (No Options)",
@@ -665,11 +665,9 @@ def suggest_option_play(
 
 
 def compute_score(s: dict) -> int:
-    """Composite 0-100 score so the CSV and email auto-rank the highest-probability plays at the top."""
     score = 0
     is_bull = "BULLISH" in s["signal"]
 
-    # Technical confirmation (max 30)
     if s["bos_confirm"].startswith("CONFIRMED"):
         score += 15
     if "(YES)" in s["ma_confirm"]:
@@ -677,7 +675,6 @@ def compute_score(s: dict) -> int:
     if s.get("confluence_count", 1) >= 2:
         score += 5
 
-    # Options flow & IV skew (max 20)
     if "ALIGNED" in s["options_flow"]:
         score += 12
     elif "MIXED" in s["options_flow"]:
@@ -689,7 +686,6 @@ def compute_score(s: dict) -> int:
         elif (is_bull and skew <= 3.0) or (not is_bull and skew >= 0):
             score += 4
 
-    # Market & Sector tailwind (max 15)
     mkt_dir = "BULLISH" if is_bull else "BEARISH"
     if mkt_dir in s.get("mkt_trend", ""):
         score += 8
@@ -699,7 +695,6 @@ def compute_score(s: dict) -> int:
     elif "N/A" in sec:
         score += 3
 
-    # Liquidity & Execution (max 20)
     oi = s.get("oi")
     sprd = s.get("spread_pct")
     if oi is not None and oi >= MIN_OPEN_INTEREST:
@@ -709,7 +704,6 @@ def compute_score(s: dict) -> int:
     elif sprd is not None and sprd <= 15.0:
         score += 4
 
-    # Earnings safety & Edge Check (max 15)
     if not s.get("earn_in_dte", False):
         score += 7
     if s.get("edge_check") == "Realistic":
@@ -717,7 +711,6 @@ def compute_score(s: dict) -> int:
     elif s.get("edge_check") == "Fair":
         score += 2
 
-    # Backtest bonus (only when n >= MIN_BACKTEST_SAMPLES)
     bt = s.get("hist_win_rate", "")
     m = re.search(r"(\d+)%\s*Win", bt)
     if m and int(m.group(1)) >= 65:
@@ -933,6 +926,9 @@ def main() -> None:
         s["vega"] = opt_res["vega"]
         s["edge_check"] = opt_res["edge_check"]
 
+        if HIDE_ILLIQUID_PLAYS and ("Wide Sprd!" in s["best_option_play"] or "Low OI!" in s["best_option_play"]):
+            continue
+
         earn_str, earn_in_dte = get_earnings_info(s["ticker"], s["current_price"], opt_res["dte"])
         s["earnings_info"] = earn_str
         s["earn_in_dte"] = earn_in_dte
@@ -940,9 +936,6 @@ def main() -> None:
         s["sector_trend"] = get_sector_trend(s["ticker"])
         s["score"] = compute_score(s)
         s["scanned_at"] = now_utc
-
-        if HIDE_ILLIQUID_PLAYS and ("Wide Sprd!" in s["best_option_play"] or "Low OI!" in s["best_option_play"]):
-            continue
 
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
         s["is_new"] = sig_id not in seen
@@ -965,7 +958,7 @@ def main() -> None:
             by=["score", "confluence_count"], ascending=[False, False]
         )[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(filtered_signals)} divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
+        print(f"Found {len(filtered_signals)} liquid divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
                 ["score", "ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "edge_check", "oi", "spread_pct", "earnings_info", "hist_win_rate", "sector_trend", "age_label", "is_new"]
@@ -973,12 +966,12 @@ def main() -> None:
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print("No qualifying RSI divergences found.")
+        print("No qualifying liquid RSI divergences found.")
 
     if new_signals:
         new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
         lines = [
-            f"RSI Multi-TF Scanner v2 ({now_utc}) — Sorted by Score (0-100)",
+            f"RSI Multi-TF Scanner v2 ({now_utc}) — Liquid Only, Sorted by Score (0-100)",
             f"Market Trend: {mkt_trend}\n",
         ]
         for s in new_signals:
@@ -989,7 +982,7 @@ def main() -> None:
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
-            subject=f"RSI v2 Alert: {len(new_signals)} New Setup(s) (Top Score {new_signals[0]['score']})",
+            subject=f"RSI v2 Alert: {len(new_signals)} New Liquid Setup(s) (Top Score {new_signals[0]['score']})",
             body="\n".join(lines),
         )
         save_seen(seen)
