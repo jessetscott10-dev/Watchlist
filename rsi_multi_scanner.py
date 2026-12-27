@@ -4,7 +4,7 @@ import os
 import re
 import smtplib
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.message import EmailMessage
 import pandas as pd
 import yfinance as yf
@@ -44,8 +44,9 @@ MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
 # Risk-free rate assumption for Black-Scholes Greeks
 RISK_FREE_RATE = 0.04
 
-# Liquidity threshold: flag options with bid/ask spread wider than this %
+# Liquidity thresholds
 MAX_SPREAD_PCT = 10.0
+MIN_OPEN_INTEREST = 100
 
 # How many bars forward to measure each historical divergence's outcome
 BACKTEST_FWD_BARS = {
@@ -82,6 +83,11 @@ TF_DTE_LABEL = {
     "1W": "90-180 DTE",
 }
 
+NO_EARNINGS_TICKERS = {
+    "QQQ", "IWM", "SPY", "XLE", "XLF", "TLT", "DIA", "REMX", "GLD", "SLV",
+    "USO", "SPCX", "HYG", "JNK", "BTC-USD", "ETH-USD", "SOL-USD", "^VIX", "DX-Y.NYB",
+}
+
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 TF_ORDER = {"15M": 0, "30M": 1, "1H": 2, "2H": 3, "4H": 4, "1D": 5, "1W": 6}
@@ -89,6 +95,8 @@ TF_ORDER = {"15M": 0, "30M": 1, "1H": 2, "2H": 3, "4H": 4, "1D": 5, "1W": 6}
 _options_cache: dict[str, str] = {}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
+_earnings_date_cache: dict[str, date | None] = {}
+_earnings_info_cache: dict[tuple[str, int], str] = {}
 
 
 def _norm_cdf(x: float) -> float:
@@ -174,6 +182,26 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     if df.index.tz is not None:
         df.index = df.index.tz_convert("UTC").tz_localize(None)
     return df
+
+
+def get_market_trend() -> str:
+    """Checks SPY daily close vs 5MA and 9MA once per scan."""
+    try:
+        df_spy = yf.download("SPY", period="2mo", interval="1d", progress=False, auto_adjust=False)
+        if df_spy.empty or len(df_spy) < MA_SLOW + 1:
+            return "UNKNOWN"
+        df_spy = normalize_df(df_spy)
+        close = df_spy["Close"]
+        ma5 = float(close.rolling(MA_FAST).mean().iloc[-1])
+        ma9 = float(close.rolling(MA_SLOW).mean().iloc[-1])
+        px = float(close.iloc[-1])
+        if px > ma5 and px > ma9:
+            return f"BULLISH (SPY ${px:.2f} > {MA_FAST}&{MA_SLOW}MA)"
+        if px < ma5 and px < ma9:
+            return f"BEARISH (SPY ${px:.2f} < {MA_FAST}&{MA_SLOW}MA)"
+        return f"MIXED (SPY ${px:.2f})"
+    except Exception:
+        return "UNKNOWN"
 
 
 def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) -> str:
@@ -284,8 +312,92 @@ def _spread_info(row: pd.Series) -> tuple[float | None, str]:
     return sprd_pct, f"Sprd {sprd_pct:.1f}%{flag}"
 
 
+def _oi_vol_info(row: pd.Series) -> str:
+    """Formats open interest and volume on a specific option strike."""
+    oi_raw = row.get("openInterest", 0)
+    vol_raw = row.get("volume", 0)
+    oi = int(0 if pd.isna(oi_raw) else oi_raw)
+    vol = int(0 if pd.isna(vol_raw) else vol_raw)
+    flag = " [Low OI!]" if oi < MIN_OPEN_INTEREST else ""
+    return f"OI {oi} / Vol {vol}{flag}"
+
+
 def _fmt_strike(strike: float) -> str:
     return f"${strike:.0f}" if strike == int(strike) else f"${strike:.2f}"
+
+
+def _get_next_earnings_date(ticker: str) -> date | None:
+    if ticker in _earnings_date_cache:
+        return _earnings_date_cache[ticker]
+    if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
+        _earnings_date_cache[ticker] = None
+        return None
+
+    today = datetime.now(timezone.utc).date()
+    earn_dt: date | None = None
+
+    try:
+        cal = yf.Ticker(ticker).calendar
+        if isinstance(cal, dict) and "Earnings Date" in cal:
+            vals = cal["Earnings Date"]
+            if isinstance(vals, (list, tuple)) and vals:
+                for v in vals:
+                    d = v.date() if isinstance(v, datetime) else v
+                    if isinstance(d, date) and d >= today:
+                        earn_dt = d
+                        break
+    except Exception:
+        pass
+
+    if earn_dt is None:
+        try:
+            ed_df = yf.Ticker(ticker).get_earnings_dates(limit=8)
+            if ed_df is not None and not ed_df.empty:
+                future = [idx.date() for idx in ed_df.index if idx.date() >= today]
+                if future:
+                    earn_dt = min(future)
+        except Exception:
+            pass
+
+    _earnings_date_cache[ticker] = earn_dt
+    return earn_dt
+
+
+def get_earnings_info(ticker: str, current_price: float, contract_dte: int) -> str:
+    """Returns next earnings date, days away, ATM implied move on post-earnings expiry, and DTE collision flag."""
+    if ticker in NO_EARNINGS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
+        return "N/A (ETF/Crypto)"
+
+    cache_key = (ticker, contract_dte)
+    if cache_key in _earnings_info_cache:
+        return _earnings_info_cache[cache_key]
+
+    earn_dt = _get_next_earnings_date(ticker)
+    if earn_dt is None:
+        _earnings_info_cache[cache_key] = "N/A"
+        return "N/A"
+
+    today = datetime.now(timezone.utc).date()
+    days_to_earn = (earn_dt - today).days
+    in_dte = days_to_earn <= contract_dte
+
+    imp_str = "Imp N/A"
+    expiries = _get_expiries(ticker)
+    post_earn_exps = [e for e in expiries if datetime.strptime(e, "%Y-%m-%d").date() >= earn_dt]
+    if post_earn_exps and current_price > 0:
+        calls, puts = _get_chain(ticker, post_earn_exps[0])
+        if not calls.empty and not puts.empty:
+            atm_call = calls.iloc[(calls["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+            atm_put = puts.iloc[(puts["strike"] - current_price).abs().argsort()[:1]].iloc[0]
+            imp_move = _mid_price(atm_call) + _mid_price(atm_put)
+            imp_pct = (imp_move / current_price) * 100.0
+            if imp_move > 0:
+                imp_str = f"Imp ±${imp_move:.2f} (±{imp_pct:.1f}%)"
+
+    status = "[IN DTE!]" if in_dte else "Clear"
+    summary = f"{earn_dt.isoformat()} ({days_to_earn}d) | {imp_str} {status}"
+    _earnings_info_cache[cache_key] = summary
+    return summary
 
 
 def get_options_projection(ticker: str, current_price: float, direction: str) -> str:
@@ -373,6 +485,12 @@ def _pick_expiry_for_dte(expiries: tuple[str, ...], target_dte: int) -> tuple[st
     return best_exp, best_dte
 
 
+def _fmt_breakeven(strike: float, premium: float, current_price: float, is_bull: bool) -> str:
+    be = strike + premium if is_bull else strike - premium
+    pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 else 0.0
+    return f"BE {_fmt_strike(be)} ({pct:+.1f}%)"
+
+
 def suggest_option_play(
     ticker: str,
     current_price: float,
@@ -382,24 +500,23 @@ def suggest_option_play(
     ma_confirm: str,
     options_flow: str,
     confluence_count: int = 1,
-) -> str:
-    """Recommends an exact contract (expiry, strike, mid-price, $/contract, Greeks, and Bid/Ask Spread %)."""
+) -> tuple[str, int]:
+    """Returns (best_option_play_text, actual_dte) with strike, cost, BE%, OI/Vol, Sprd%, and Greeks."""
+    target_dte = TF_TARGET_DTE.get(timeframe, 38)
     if "N/A (No Options)" in options_flow or options_flow == "N/A":
-        return "SPOT / SHARES ONLY (No Options)"
+        return "SPOT / SHARES ONLY (No Options)", target_dte
 
     expiries = _get_expiries(ticker)
     if not expiries:
-        return "SPOT / SHARES ONLY (No Options)"
+        return "SPOT / SHARES ONLY (No Options)", target_dte
 
     is_bull = "BULLISH" in signal
     opt_char = "C" if is_bull else "P"
     opt_type = "call" if is_bull else "put"
-    target_dte = TF_TARGET_DTE.get(timeframe, 38)
     dte_label = TF_DTE_LABEL.get(timeframe, "30-45 DTE")
     expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte)
     T = max(actual_dte, 1) / 365.0
 
-    # Parse ATM IV % from options_flow string (e.g., "IV 19.4%")
     iv_match = re.search(r"IV\s+([\d.]+)%", options_flow)
     iv = float(iv_match.group(1)) if iv_match else None
 
@@ -411,12 +528,12 @@ def suggest_option_play(
     calls, puts = _get_chain(ticker, expiry)
     df_opt = calls if is_bull else puts
     if df_opt.empty:
-        return f"{opt_type.title()} ({expiry}, {actual_dte} DTE) — chain unavailable"
+        return f"{opt_type.title()} ({expiry}, {actual_dte} DTE) — chain unavailable", actual_dte
 
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
 
-    # 1. Not confirmed yet -> give target contract to watch with Greeks + Spread %
+    # 1. Not confirmed yet -> give target contract to watch with full mechanics
     if not bos_ok and not ma_ok:
         atm_row = df_opt.iloc[atm_idx]
         atm_strike = float(atm_row["strike"])
@@ -424,32 +541,34 @@ def suggest_option_play(
         atm_iv = float(atm_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_str = _fmt_greeks(bs_greeks(current_price, atm_strike, T, atm_iv, opt_type))
         _, sprd_lbl = _spread_info(atm_row)
+        oi_lbl = _oi_vol_info(atm_row)
+        be_lbl = _fmt_breakeven(atm_strike, atm_px, current_price, is_bull)
         return (
             f"WAIT (Need BOS/MA) | Watch {expiry} {_fmt_strike(atm_strike)}{opt_char} "
-            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct) | {sprd_lbl} | {g_str} | {actual_dte} DTE"
+            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct) | {be_lbl} | {oi_lbl} | {sprd_lbl} | {g_str} | {actual_dte} DTE",
+            actual_dte,
         )
 
     # 2. Options flow is actively fighting the divergence
     if against:
-        return f"CAUTION (Flow Against) | Shares or Wait ({dte_label})"
+        return f"CAUTION (Flow Against) | Shares or Wait ({dte_label})", actual_dte
 
     prefix = "" if (bos_ok and ma_ok) else "EARLY: "
     conv = " (High Conv.)" if (bos_ok and ma_ok and aligned and confluence_count >= 2) else ""
 
     def single_itm_text() -> str:
-        if is_bull:
-            idx = max(0, atm_idx - 1)
-        else:
-            idx = min(len(df_opt) - 1, atm_idx + 1)
+        idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
         row = df_opt.iloc[idx]
         strike = float(row["strike"])
         px = _mid_price(row)
         leg_iv = float(row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_str = _fmt_greeks(bs_greeks(current_price, strike, T, leg_iv, opt_type))
         _, sprd_lbl = _spread_info(row)
+        oi_lbl = _oi_vol_info(row)
+        be_lbl = _fmt_breakeven(strike, px, current_price, is_bull)
         return (
             f"{prefix}Buy {expiry} {_fmt_strike(strike)}{opt_char} "
-            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
+            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {be_lbl} | {oi_lbl} | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
         )
 
     def debit_spread_text() -> str:
@@ -471,6 +590,7 @@ def suggest_option_play(
         width = abs(short_strike - long_strike)
         debit = max(0.01, _mid_price(long_row) - _mid_price(short_row))
         max_profit = max(0.0, width - debit)
+        be_lbl = _fmt_breakeven(long_strike, debit, current_price, is_bull)
 
         long_sprd, _ = _spread_info(long_row)
         short_sprd, _ = _spread_info(short_row)
@@ -482,6 +602,12 @@ def suggest_option_play(
         else:
             sprd_lbl = "Sprd N/A"
 
+        long_oi = int(0 if pd.isna(long_row.get("openInterest", 0)) else long_row.get("openInterest", 0))
+        short_oi = int(0 if pd.isna(short_row.get("openInterest", 0)) else short_row.get("openInterest", 0))
+        min_oi = min(long_oi, short_oi)
+        oi_flag = " [Low OI!]" if min_oi < MIN_OPEN_INTEREST else ""
+        oi_lbl = f"MinOI {min_oi}{oi_flag}"
+
         long_iv = float(long_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         short_iv = float(short_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
         g_long = bs_greeks(current_price, long_strike, T, long_iv, opt_type)
@@ -492,16 +618,16 @@ def suggest_option_play(
         return (
             f"{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
             f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
-            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
+            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {be_lbl} | {oi_lbl} | {sprd_lbl} | {g_str} | {actual_dte} DTE{conv}"
         )
 
     if iv is None or iv < 20.0:
-        return single_itm_text()
+        return single_itm_text(), actual_dte
     if iv < 40.0:
-        return single_itm_text() if aligned else debit_spread_text()
+        return (single_itm_text() if aligned else debit_spread_text()), actual_dte
     if iv < 60.0:
-        return f"{debit_spread_text()} [Cap IV]"
-    return f"High IV ({iv:.0f}%): Shares or {debit_spread_text()}"
+        return f"{debit_spread_text()} [Cap IV]", actual_dte
+    return f"High IV ({iv:.0f}%): Shares or {debit_spread_text()}", actual_dte
 
 
 def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str:
@@ -522,7 +648,7 @@ def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str
     max_entry_idx = len(df_bt) - 1 - fwd_bars
     for i in range(1, len(pivots)):
         p1, p2 = pivots[i - 1], pivots[i]
-        entry_idx = p2 + PIVOT_RIGHT  # Enter only after Pivot 2 is confirmed
+        entry_idx = p2 + PIVOT_RIGHT
         if (p2 - p1 > LOOKBACK_BARS) or (entry_idx > max_entry_idx):
             continue
 
@@ -552,7 +678,6 @@ def backtest_divergence(df: pd.DataFrame, timeframe: str, direction: str) -> str
 
 
 def format_age_label(days_ago: float, timeframe: str) -> str:
-    """Shows weeks ago for 1W and days ago for all other timeframes."""
     if timeframe == "1W":
         return f"{days_ago / 7.0:.1f}w ago"
     return f"{days_ago:.1f}d ago"
@@ -579,7 +704,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
     max_days = (MAX_WEEKS_AFTER_P2 * 7.0) if timeframe == "1W" else MAX_DAYS_AFTER_P2
     signals = []
 
-    # 1. BEARISH DIVERGENCE (SHORT SETUP) — checks last 2 consecutive pivot pairs
+    # 1. BEARISH DIVERGENCE (SHORT SETUP)
     highs = find_pivots(df["High"], PIVOT_LEFT, PIVOT_RIGHT, mode="high")
     for idx in range(len(highs) - 1, max(0, len(highs) - 3), -1):
         p1, p2 = highs[idx - 1], highs[idx]
@@ -622,7 +747,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                 })
                 break
 
-    # 2. BULLISH DIVERGENCE (LONG SETUP) — checks last 2 consecutive pivot pairs
+    # 2. BULLISH DIVERGENCE (LONG SETUP)
     lows = find_pivots(df["Low"], PIVOT_LEFT, PIVOT_RIGHT, mode="low")
     for idx in range(len(lows) - 1, max(0, len(lows) - 3), -1):
         p1, p2 = lows[idx - 1], lows[idx]
@@ -676,10 +801,7 @@ def add_mtf_confluence(signals: list[dict]) -> None:
     for s in signals:
         tfs = sorted(grouped[(s["ticker"], s["signal"])], key=lambda x: TF_ORDER.get(x, 99))
         s["confluence_count"] = len(tfs)
-        if len(tfs) > 1:
-            s["mtf_confluence"] = f"{len(tfs)}TF ({'+'.join(tfs)})"
-        else:
-            s["mtf_confluence"] = "1TF"
+        s["mtf_confluence"] = f"{len(tfs)}TF ({'+'.join(tfs)})" if len(tfs) > 1 else "1TF"
 
 
 def load_seen() -> set:
@@ -723,6 +845,9 @@ def main() -> None:
     all_signals = []
     new_signals = []
 
+    mkt_trend = get_market_trend()
+    print(f"Market Trend: {mkt_trend}\n")
+
     for ticker in TICKERS:
         try:
             df_15m = yf.download(ticker, period="60d", interval="15m", progress=False, auto_adjust=False)
@@ -756,7 +881,7 @@ def main() -> None:
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     for s in all_signals:
-        s["best_option_play"] = suggest_option_play(
+        play_text, contract_dte = suggest_option_play(
             ticker=s["ticker"],
             current_price=s["current_price"],
             timeframe=s["timeframe"],
@@ -766,6 +891,9 @@ def main() -> None:
             options_flow=s["options_flow"],
             confluence_count=s.get("confluence_count", 1),
         )
+        s["best_option_play"] = play_text
+        s["earnings_info"] = get_earnings_info(s["ticker"], s["current_price"], contract_dte)
+        s["mkt_trend"] = mkt_trend
         s["scanned_at"] = now_utc
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
         s["is_new"] = sig_id not in seen
@@ -776,7 +904,7 @@ def main() -> None:
     cols = [
         "ticker", "timeframe", "signal", "mtf_confluence",
         "bos_confirm", "vol_confirm", "options_flow", "best_option_play",
-        "hist_win_rate", "ma_confirm", "pct_from_p2",
+        "earnings_info", "hist_win_rate", "ma_confirm", "mkt_trend", "pct_from_p2",
         "pivot_1_time", "pivot_1_price", "pivot_1_rsi", "pivot_2_time",
         "pivot_2_price", "pivot_2_rsi", "current_price", "current_rsi",
         "ma5", "ma9", "days_ago", "age_label", "scanned_at", "is_new",
@@ -789,7 +917,7 @@ def main() -> None:
         print(f"Found {len(all_signals)} divergence(s) (max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w for 1W, {len(new_signals)} new):\n")
         print(
             df_out[
-                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "vol_confirm", "options_flow", "best_option_play", "hist_win_rate", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
+                ["ticker", "timeframe", "signal", "mtf_confluence", "bos_confirm", "options_flow", "best_option_play", "earnings_info", "hist_win_rate", "ma_confirm", "pct_from_p2", "age_label", "is_new"]
             ].to_string(index=False)
         )
     else:
@@ -798,13 +926,17 @@ def main() -> None:
 
     if new_signals:
         new_signals.sort(key=lambda x: (x["days_ago"], -x["confluence_count"]))
-        lines = [f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w (1W)\n"]
+        lines = [
+            f"BALANCED RSI Divergence Setups ({now_utc}) — Max {int(MAX_DAYS_AFTER_P2)}d / {int(MAX_WEEKS_AFTER_P2)}w (1W)",
+            f"Market Trend: {mkt_trend}\n",
+        ]
         for s in new_signals:
             lines.append(
                 f"- {s['ticker']} ({s['timeframe']}) {s['signal']} [{s['mtf_confluence']}] | "
                 f"BOS: {s['bos_confirm']} | Vol: {s['vol_confirm']} | "
                 f"Opts: {s['options_flow']} | Play: {s['best_option_play']} | "
-                f"Hist: {s['hist_win_rate']} | MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
+                f"Earn: {s['earnings_info']} | Hist: {s['hist_win_rate']} | "
+                f"MA: {s['ma_confirm']} | Dist P2: {s['pct_from_p2']} | "
                 f"RSI {s['pivot_1_rsi']} -> {s['pivot_2_rsi']} -> Now {s['current_rsi']} | "
                 f"Price ${s['pivot_2_price']} -> Now ${s['current_price']} ({s['age_label']})"
             )
