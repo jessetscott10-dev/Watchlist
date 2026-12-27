@@ -10,6 +10,7 @@ import pandas as pd
 import yfinance as yf
 
 TICKERS = [
+    # Original watchlist
     "QQQ", "IWM", "SPY", "AAPL", "MSFT", "XLE", "XLF", "TLT", "DIA",
     "UNH", "BTC-USD", "ETH-USD", "SOL-USD", "NVDA", "INTC", "PFE", "TGT", "REMX", "GLD", "SLV",
     "NOW", "USO", "AMD", "SNDK", "MU",
@@ -20,6 +21,11 @@ TICKERS = [
     "MCD", "RBLX", "WMT", "POOL", "DE", "LULU", "DEO", "BABA", "ANT",
     "NBIS", "BE", "CRWV", "^VIX",
     "REFI", "RKT", "HYG", "JNK", "DX-Y.NYB", "CVX", "MO", "COST",
+    # 20 High-Liquidity Options Additions
+    "TSLA", "AVGO", "QCOM", "MRVL", "PANW",
+    "COIN", "MSTR", "HOOD", "SOFI", "XYZ",
+    "BAC", "GS", "V", "XOM", "CVNA",
+    "LLY", "MRNA", "NOC", "IBIT", "SMH",
 ]
 
 SECTOR_NAMES = {
@@ -34,22 +40,25 @@ TICKER_SECTOR = {
     "AMD": "XLK", "SNDK": "XLK", "MU": "XLK", "ORCL": "XLK", "PLTR": "XLK",
     "CRM": "XLK", "SNOW": "XLK", "ACN": "XLK", "IBM": "XLK", "ADBE": "XLK",
     "NBIS": "XLK", "CRWV": "XLK",
+    "AVGO": "XLK", "QCOM": "XLK", "MRVL": "XLK", "PANW": "XLK", "MSTR": "XLK",
     # Comm Services (XLC)
     "META": "XLC", "NFLX": "XLC", "GOOGL": "XLC", "TTD": "XLC", "RBLX": "XLC",
     # Consumer Discretionary (XLY)
     "AMZN": "XLY", "NKE": "XLY", "HD": "XLY", "MCD": "XLY", "POOL": "XLY",
-    "LULU": "XLY", "BABA": "XLY",
+    "LULU": "XLY", "BABA": "XLY", "TSLA": "XLY", "CVNA": "XLY",
     # Consumer Staples (XLP)
     "TGT": "XLP", "CAG": "XLP", "KHC": "XLP", "CLX": "XLP", "PEP": "XLP",
     "CELH": "XLP", "WMT": "XLP", "DEO": "XLP", "MO": "XLP", "COST": "XLP",
     # Healthcare (XLV)
-    "UNH": "XLV", "PFE": "XLV", "MRK": "XLV", "NVO": "XLV",
+    "UNH": "XLV", "PFE": "XLV", "MRK": "XLV", "NVO": "XLV", "LLY": "XLV", "MRNA": "XLV",
     # Financials (XLF)
     "JPM": "XLF", "C": "XLF", "RKT": "XLF", "REFI": "XLF",
+    "COIN": "XLF", "HOOD": "XLF", "SOFI": "XLF", "XYZ": "XLF",
+    "BAC": "XLF", "GS": "XLF", "V": "XLF",
     # Energy (XLE)
-    "NOG": "XLE", "CVX": "XLE",
+    "NOG": "XLE", "CVX": "XLE", "XOM": "XLE",
     # Industrials (XLI)
-    "RKLB": "XLI", "FDX": "XLI", "BA": "XLI", "LMT": "XLI", "DE": "XLI", "BE": "XLI",
+    "RKLB": "XLI", "FDX": "XLI", "BA": "XLI", "LMT": "XLI", "DE": "XLI", "BE": "XLI", "NOC": "XLI",
     # Real Estate (XLRE)
     "IIPR": "XLRE",
 }
