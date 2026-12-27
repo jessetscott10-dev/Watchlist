@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import smtplib
@@ -39,6 +40,9 @@ MA_SLOW = 9
 # Max age filters
 MAX_DAYS_AFTER_P2 = 10.0   # For 15M, 30M, 1H, 2H, 4H, 1D
 MAX_WEEKS_AFTER_P2 = 10.0  # For 1W (10 weeks = 70 calendar days)
+
+# Risk-free rate assumption for Black-Scholes Greeks
+RISK_FREE_RATE = 0.04
 
 # How many bars forward to measure each historical divergence's outcome
 BACKTEST_FWD_BARS = {
@@ -82,6 +86,48 @@ TF_ORDER = {"15M": 0, "30M": 1, "1H": 2, "2H": 3, "4H": 4, "1D": 5, "1W": 6}
 _options_cache: dict[str, str] = {}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def bs_greeks(
+    S: float,
+    K: float,
+    T: float,
+    iv: float,
+    opt_type: str = "call",
+    r: float = RISK_FREE_RATE,
+) -> dict[str, float]:
+    """Calculates Black-Scholes delta, gamma, theta (per day), and vega (per 1% IV move)."""
+    if S <= 0 or K <= 0 or T <= 0 or iv <= 0:
+        return {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
+
+    sqrt_t = math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * iv * iv) * T) / (iv * sqrt_t)
+    d2 = d1 - iv * sqrt_t
+    pdf_d1 = _norm_pdf(d1)
+
+    gamma = pdf_d1 / (S * iv * sqrt_t)
+    vega = (S * pdf_d1 * sqrt_t) / 100.0  # per 1% move in IV
+
+    if opt_type == "call":
+        delta = _norm_cdf(d1)
+        theta = (-(S * pdf_d1 * iv) / (2.0 * sqrt_t) - r * K * math.exp(-r * T) * _norm_cdf(d2)) / 365.0
+    else:
+        delta = _norm_cdf(d1) - 1.0
+        theta = (-(S * pdf_d1 * iv) / (2.0 * sqrt_t) + r * K * math.exp(-r * T) * _norm_cdf(-d2)) / 365.0
+
+    return {"delta": delta, "gamma": gamma, "theta": theta, "vega": vega}
+
+
+def _fmt_greeks(g: dict[str, float]) -> str:
+    return f"Δ {g['delta']:.2f} / Θ {g['theta']:+.2f} / ν {g['vega']:.2f}"
 
 
 def wilder_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -319,7 +365,7 @@ def suggest_option_play(
     options_flow: str,
     confluence_count: int = 1,
 ) -> str:
-    """Recommends an exact contract (expiry, strike, mid-price & $/contract) aligned with IV and timeframe."""
+    """Recommends an exact contract (expiry, strike, mid-price, $/contract, and Greeks) aligned with IV and timeframe."""
     if "N/A (No Options)" in options_flow or options_flow == "N/A":
         return "SPOT / SHARES ONLY (No Options)"
 
@@ -329,10 +375,11 @@ def suggest_option_play(
 
     is_bull = "BULLISH" in signal
     opt_char = "C" if is_bull else "P"
-    opt_type = "Call" if is_bull else "Put"
+    opt_type = "call" if is_bull else "put"
     target_dte = TF_TARGET_DTE.get(timeframe, 38)
     dte_label = TF_DTE_LABEL.get(timeframe, "30-45 DTE")
     expiry, actual_dte = _pick_expiry_for_dte(expiries, target_dte)
+    T = max(actual_dte, 1) / 365.0
 
     # Parse ATM IV % from options_flow string (e.g., "IV 19.4%")
     iv_match = re.search(r"IV\s+([\d.]+)%", options_flow)
@@ -346,18 +393,21 @@ def suggest_option_play(
     calls, puts = _get_chain(ticker, expiry)
     df_opt = calls if is_bull else puts
     if df_opt.empty:
-        return f"{opt_type} ({expiry}, {actual_dte} DTE) — chain unavailable"
+        return f"{opt_type.title()} ({expiry}, {actual_dte} DTE) — chain unavailable"
 
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
 
-    # 1. Not confirmed yet -> give target contract to watch, don't burn theta yet
+    # 1. Not confirmed yet -> give target contract to watch with Greeks
     if not bos_ok and not ma_ok:
         atm_row = df_opt.iloc[atm_idx]
+        atm_strike = float(atm_row["strike"])
         atm_px = _mid_price(atm_row)
+        atm_iv = float(atm_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+        g_str = _fmt_greeks(bs_greeks(current_price, atm_strike, T, atm_iv, opt_type))
         return (
-            f"WAIT (Need BOS/MA) | Watch {expiry} {_fmt_strike(float(atm_row['strike']))}{opt_char} "
-            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct, {actual_dte} DTE)"
+            f"WAIT (Need BOS/MA) | Watch {expiry} {_fmt_strike(atm_strike)}{opt_char} "
+            f"@ ${atm_px:.2f} (${atm_px * 100:.0f}/ct) | {g_str} | {actual_dte} DTE"
         )
 
     # 2. Options flow is actively fighting the divergence
@@ -373,10 +423,13 @@ def suggest_option_play(
         else:
             idx = min(len(df_opt) - 1, atm_idx + 1)
         row = df_opt.iloc[idx]
+        strike = float(row["strike"])
         px = _mid_price(row)
+        leg_iv = float(row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+        g_str = _fmt_greeks(bs_greeks(current_price, strike, T, leg_iv, opt_type))
         return (
-            f"{prefix}Buy {expiry} {_fmt_strike(float(row['strike']))}{opt_char} "
-            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {actual_dte} DTE{conv}"
+            f"{prefix}Buy {expiry} {_fmt_strike(strike)}{opt_char} "
+            f"@ ${px:.2f} (${px * 100:.0f}/ct) | {g_str} | {actual_dte} DTE{conv}"
         )
 
     def debit_spread_text() -> str:
@@ -398,10 +451,18 @@ def suggest_option_play(
         width = abs(short_strike - long_strike)
         debit = max(0.01, _mid_price(long_row) - _mid_price(short_row))
         max_profit = max(0.0, width - debit)
+
+        long_iv = float(long_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+        short_iv = float(short_row.get("impliedVolatility", 0.0) or 0.0) or ((iv or 0.0) / 100.0)
+        g_long = bs_greeks(current_price, long_strike, T, long_iv, opt_type)
+        g_short = bs_greeks(current_price, short_strike, T, short_iv, opt_type)
+        net_g = {k: g_long[k] - g_short[k] for k in g_long}
+        g_str = _fmt_greeks(net_g)
+
         return (
             f"{prefix}Buy {expiry} {_fmt_strike(long_strike)}{opt_char} / "
             f"Sell {_fmt_strike(short_strike)}{opt_char} @ ${debit:.2f} "
-            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {actual_dte} DTE{conv}"
+            f"(${debit * 100:.0f}/ct, Max +${max_profit * 100:.0f}) | {g_str} | {actual_dte} DTE{conv}"
         )
 
     if iv is None or iv < 20.0:
