@@ -135,6 +135,8 @@ NO_EARNINGS_TICKERS = {
     "IBIT", "SMH",
 }
 
+NO_OPTIONS_TICKERS = {"^VIX", "DX-Y.NYB", "BTC-USD", "ETH-USD", "SOL-USD"}
+
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 IV_LOG_FILE = "iv_log.csv"
@@ -1143,6 +1145,10 @@ def suggest_option_play(
         "earn_info": get_earnings_info(ticker, current_price, target_dte),
     }
 
+    if ticker in NO_OPTIONS_TICKERS or ticker.startswith("^"):
+        base["play_text"] = "INDEX / MACRO ONLY (Skip Options)"
+        return base
+
     expiries = _get_expiries(ticker)
     if not expiries or current_price <= 0:
         return base
@@ -1794,6 +1800,15 @@ def main() -> None:
         s["vega"] = opt_res["vega"]
         s["edge_check"] = opt_res["edge_check"]
 
+        # Downgrade broken quotes or zero-OI rows out of ACTIONABLE
+        severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
+        has_severe_quote = (
+            (s.get("oi") == 0)
+            or any(m in s["best_option_play"] for m in severe_quote_markers)
+        )
+        if has_severe_quote and s["action_status"] == "ACTIONABLE":
+            s["action_status"] = "CAUTION_QUOTE"
+
         bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!", "High Slip ")
         if HIDE_ILLIQUID_PLAYS and (not opt_res["is_liquid_valid"] or any(m in s["best_option_play"] for m in bad_markers)):
             funnel["drop_illiquid"] += 1
@@ -1849,6 +1864,8 @@ def main() -> None:
         s["quote_status"] = quote_status
         s["market_open"] = market_open
         s["score"] = compute_score(s)
+        if s["action_status"] == "CAUTION_QUOTE":
+            s["score"] = min(s["score"], 45)
         s["scanned_at"] = now_utc
 
         sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['div_type']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
