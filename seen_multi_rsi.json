@@ -60,8 +60,8 @@
     "first_seen_price": null
   },
   "CLX_1H_BULLISH (LONG)_2026-12-21 20:00_2026-12-23 20:00": {
-    "first_seen_at": null,
-    "first_seen_price": null
+    "first_seen_at": "2026-12-28 15:04 UTC",
+    "first_seen_price": 104.82
   },
   "CLX_1H_BULLISH (LONG)_2026-12-21 20:30_2026-12-23 19:30": {
     "first_seen_at": null,
@@ -71,9 +71,17 @@
     "first_seen_at": null,
     "first_seen_price": null
   },
+  "CLX_2H_BULLISH (LONG)_2026-12-21 20:00_2026-12-23 20:00": {
+    "first_seen_at": "2026-12-28 15:04 UTC",
+    "first_seen_price": 104.82
+  },
   "CLX_30M_BULLISH (LONG)_2026-12-21 20:30_2026-12-23 16:00": {
-    "first_seen_at": null,
-    "first_seen_price": null
+    "first_seen_at": "2026-12-28 15:04 UTC",
+    "first_seen_price": 104.82
+  },
+  "CLX_4H_BULLISH (LONG)_2026-12-21 20:00_2026-12-23 20:00": {
+    "first_seen_at": "2026-12-28 15:04 UTC",
+    "first_seen_price": 104.82
   },
   "CRM_2H_BULLISH (LONG)_2026-12-16 14:00_2026-12-22 16:00": {
     "first_seen_at": "2026-12-27 17:33 UTC",
