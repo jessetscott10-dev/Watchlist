@@ -1,12 +1,9 @@
 import json
 import math
 import os
-import re
-import smtplib
 import time
 from collections import defaultdict
 from datetime import date, datetime, timezone
-from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
@@ -1651,31 +1648,12 @@ def save_seen(seen: dict[str, dict]) -> None:
         json.dump(dict(sorted(seen.items())), f, indent=2)
 
 
-def send_email(subject: str, body: str) -> None:
-    user = os.environ.get("EMAIL_USER", "").strip()
-    password = os.environ.get("EMAIL_PASS", "").strip()
-    to_addr = os.environ.get("EMAIL_TO", "").strip()
-    if not (user and password and to_addr):
-        print("EMAIL DEBUG: Missing EMAIL_USER, EMAIL_PASS, or EMAIL_TO secret.")
-        return
-    msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, user, to_addr
-    msg.set_content(body)
-    try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-            smtp.login(user, password)
-            smtp.send_message(msg)
-        print(f"EMAIL DEBUG: Sent OK to {to_addr}.")
-    except Exception as e:
-        print(f"EMAIL DEBUG: Failed to send -> {e}")
-
-
 def main() -> None:
     os.makedirs("output", exist_ok=True)
     seen = load_seen()
     seen_dirty = False
     all_signals = []
-    new_signals = []
+    new_signals_count = 0
     daily_iv_to_log: dict[str, float] = {}
     funnel = defaultdict(int)
 
@@ -1926,7 +1904,7 @@ def main() -> None:
                 s["pct_since_signal"] = 0.0
                 seen[sig_id] = {"first_seen_at": now_utc, "first_seen_price": s["current_price"]}
                 seen_dirty = True
-                new_signals.append(s)
+                new_signals_count += 1
             else:
                 s["is_new"] = False
                 meta = seen.get(sig_id, {})
@@ -1979,7 +1957,7 @@ def main() -> None:
 
         df_out = df_out[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({len(new_signals)} new) — sorted by Score:\n")
+        print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({new_signals_count} new) — sorted by Score:\n")
         print(
             df_out[
                 ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "is_new"]
@@ -1991,40 +1969,6 @@ def main() -> None:
 
     if seen_dirty:
         save_seen(seen)
-
-    if new_signals:
-        if KEEP_BEST_TF_ONLY:
-            seen_tb = set()
-            dedup_new = []
-            for s in sorted(new_signals, key=lambda x: (-x["score"], -x["confluence_count"])):
-                k = (s["ticker"], s["dte_bucket"])
-                if k not in seen_tb:
-                    seen_tb.add(k)
-                    dedup_new.append(s)
-            new_signals = dedup_new
-        else:
-            new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
-
-        lines = [
-            f"RSI Multi-TF Scanner v6 (7-60 DTE) ({now_utc}) — Quote Status: {quote_status} (market_open={market_open})",
-            f"Market Trend: {mkt_trend} | VIX: {vix_level} (5d: {vix_5d_chg_pct}%)\n",
-        ]
-        for s in new_signals:
-            lines.append(
-                f"[{s['score']} | {s['action_status']} | {s['dte_bucket']}] {s['ticker']} ({s['timeframe']}) {s['signal']} ({s['div_type']}) [{s['mtf_confluence']}] | "
-                f"IV/HV: {s['iv_hv_ratio']} | IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
-                f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}, Opt {s['opt_rr_to_t1']}x) | "
-                f"T2 ${s['target_2']} ({s['t2_prob']}, Opt {s['opt_rr_to_t2']}x) | T3 ${s['target_3']} ({s['t3_prob']}) | "
-                f"POP {s['pop_approx']}% ({s['edge_check']}) | BE/Exp {s['be_vs_exp_dte']} | Θ%/d {s['theta_pct_daily']}% | "
-                f"EarnBuf {s['earn_buffer_days']}d | Vol/OI {s['vol_oi_ratio']} | "
-                f"Play: {s['best_option_play']} ({s['age_label']})"
-            )
-        send_email(
-            subject=f"RSI v6 Alert (7-60 DTE): {len(new_signals)} New Setup(s) (Top Score {new_signals[0]['score']})",
-            body="\n".join(lines),
-        )
-    else:
-        print("EMAIL DEBUG: 0 new signals this run — no email sent.")
 
 
 if __name__ == "__main__":
