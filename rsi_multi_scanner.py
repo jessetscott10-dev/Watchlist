@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 import pandas as pd
+import requests
 import yfinance as yf
 
 TICKERS = [
@@ -125,6 +126,12 @@ FETCH_SHORT_INTEREST = True
 REQUEST_SLEEP_SEC = 0.35
 RETRY_SLEEP_SEC = 2.0
 
+# Unusual Whales API Config (Optional: leave UW_API_KEY unset to skip instantly)
+UW_API_KEY = os.getenv("UW_API_KEY")
+UW_BASE_URL = "https://api.unusualwhales.com"
+UW_REQUEST_SLEEP_SEC = 0.15
+UW_DEEP_DIVE_CSV = "output/uw_deep_dive.csv"
+
 NO_EARNINGS_TICKERS = {
     "QQQ", "IWM", "SPY", "XLE", "XLF", "TLT", "DIA", "REMX", "GLD", "SLV",
     "USO", "SPCX", "HYG", "JNK", "BTC-USD", "ETH-USD", "SOL-USD", "^VIX", "DX-Y.NYB",
@@ -146,8 +153,253 @@ _earnings_info_cache: dict[tuple[str, int], dict] = {}
 _sector_trend_cache: dict[str, str] = {}
 _daily_df_cache: dict[str, pd.DataFrame] = {}
 _short_interest_cache: dict[str, float | None] = {}
+_uw_cache: dict[str, dict] = {}
+_uw_market_tide_cache: str | None = None
 _spy_ret_20d: float | None = None
 _iv_log_df: pd.DataFrame | None = None
+
+
+def _uw_enabled() -> bool:
+    return bool(UW_API_KEY and UW_API_KEY.strip())
+
+
+def _uw_headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {UW_API_KEY.strip()}",
+        "Accept": "application/json",
+    }
+
+
+def get_uw_market_tide() -> str:
+    """Fetches overall market options flow sentiment via /api/market/market-tide."""
+    global _uw_market_tide_cache
+    if _uw_market_tide_cache is not None:
+        return _uw_market_tide_cache
+    if not _uw_enabled():
+        _uw_market_tide_cache = "N/A"
+        return _uw_market_tide_cache
+    try:
+        r = requests.get(
+            f"{UW_BASE_URL}/api/market/market-tide",
+            headers=_uw_headers(),
+            params={"interval_5m": False},
+            timeout=10,
+        )
+        if r.ok:
+            data = r.json().get("data", [])
+            if data:
+                latest = data[-1]
+                net_call = _safe_float(latest.get("net_call_premium"), 0.0) or 0.0
+                net_put = _safe_float(latest.get("net_put_premium"), 0.0) or 0.0
+                if net_call > net_put * 1.15 and net_call > 0:
+                    _uw_market_tide_cache = "BULLISH"
+                elif net_put > net_call * 1.15 and net_put > 0:
+                    _uw_market_tide_cache = "BEARISH"
+                else:
+                    _uw_market_tide_cache = "MIXED"
+                return _uw_market_tide_cache
+    except Exception:
+        pass
+    _uw_market_tide_cache = "N/A"
+    return _uw_market_tide_cache
+
+
+def get_uw_enrichment(ticker: str) -> dict:
+    """
+    Pulls verified Unusual Whales institutional data for a shortlisted ticker.
+    Returns empty/N/A fields immediately when UW_API_KEY is not configured.
+    """
+    empty = {
+        "uw_net_flow_bias": "N/A",
+        "uw_bull_prem": None,
+        "uw_bear_prem": None,
+        "uw_sweep_count": None,
+        "uw_iv_rank": None,
+        "uw_opt_call_vol": None,
+        "uw_opt_put_vol": None,
+        "uw_dp_prints": None,
+        "uw_dp_notional": None,
+        "uw_call_gex": None,
+        "uw_put_gex": None,
+        "uw_gex_call_magnet": None,
+        "uw_gex_put_magnet": None,
+        "uw_net_call_prem_tick": None,
+        "uw_net_put_prem_tick": None,
+    }
+    if not _uw_enabled() or ticker.startswith("^") or ticker.endswith("-USD"):
+        return empty
+    if ticker in _uw_cache:
+        return _uw_cache[ticker]
+
+    headers = _uw_headers()
+    out = dict(empty)
+
+    # 1. Flow Alerts (/api/option-trades/flow-alerts)
+    try:
+        r = requests.get(
+            f"{UW_BASE_URL}/api/option-trades/flow-alerts",
+            headers=headers,
+            params={"ticker_symbol": ticker, "limit": 50},
+            timeout=10,
+        )
+        if r.ok:
+            alerts = r.json().get("data", [])
+            bull_p, bear_p, sweeps = 0.0, 0.0, 0
+            for a in alerts:
+                prem = _safe_float(a.get("total_premium"), 0.0) or 0.0
+                if a.get("has_sweep"):
+                    sweeps += 1
+                sent = str(a.get("sentiment") or "").lower()
+                if sent == "bullish":
+                    bull_p += prem
+                elif sent == "bearish":
+                    bear_p += prem
+            out["uw_bull_prem"] = round(bull_p, 0)
+            out["uw_bear_prem"] = round(bear_p, 0)
+            out["uw_sweep_count"] = sweeps
+            if bull_p > bear_p * 1.25 and bull_p > 0:
+                out["uw_net_flow_bias"] = "BULLISH"
+            elif bear_p > bull_p * 1.25 and bear_p > 0:
+                out["uw_net_flow_bias"] = "BEARISH"
+            else:
+                out["uw_net_flow_bias"] = "MIXED"
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 2. IV Rank (/api/stock/{ticker}/iv-rank)
+    try:
+        r = requests.get(f"{UW_BASE_URL}/api/stock/{ticker}/iv-rank", headers=headers, timeout=10)
+        if r.ok:
+            data = r.json().get("data", [])
+            if data:
+                latest = data[0] if isinstance(data, list) else data
+                val = _safe_float(latest.get("iv_rank_1y"), None)
+                if val is not None:
+                    out["uw_iv_rank"] = round(val, 1)
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 3. Options Volume / PC Ratio (/api/stock/{ticker}/options-volume)
+    try:
+        r = requests.get(f"{UW_BASE_URL}/api/stock/{ticker}/options-volume", headers=headers, timeout=10)
+        if r.ok:
+            data = r.json().get("data", [])
+            if data:
+                latest = data[0] if isinstance(data, list) else data
+                out["uw_opt_call_vol"] = _safe_int(latest.get("call_volume"), 0)
+                out["uw_opt_put_vol"] = _safe_int(latest.get("put_volume"), 0)
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 4. Dark Pool Prints (/api/darkpool/{ticker})
+    try:
+        r = requests.get(
+            f"{UW_BASE_URL}/api/darkpool/{ticker}",
+            headers=headers,
+            params={"limit": 50},
+            timeout=10,
+        )
+        if r.ok:
+            prints = r.json().get("data", [])
+            out["uw_dp_prints"] = len(prints)
+            total_notional = 0.0
+            for p in prints:
+                px = _safe_float(p.get("price"), 0.0) or 0.0
+                sz = _safe_int(p.get("size"), 0)
+                prem = _safe_float(p.get("premium"), None)
+                total_notional += prem if prem is not None else (px * sz)
+            out["uw_dp_notional"] = round(total_notional, 0) if total_notional > 0 else None
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 5. Aggregate Greek Exposure (/api/stock/{ticker}/greek-exposure)
+    try:
+        r = requests.get(f"{UW_BASE_URL}/api/stock/{ticker}/greek-exposure", headers=headers, timeout=10)
+        if r.ok:
+            data = r.json().get("data", [])
+            if data:
+                latest = data[-1] if isinstance(data, list) else data
+                cg = _safe_float(latest.get("call_gex"), None)
+                pg = _safe_float(latest.get("put_gex"), None)
+                if cg is not None:
+                    out["uw_call_gex"] = round(cg, 0)
+                if pg is not None:
+                    out["uw_put_gex"] = round(pg, 0)
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 6. Spot GEX by Strike (/api/stock/{ticker}/spot-exposures/strike)
+    try:
+        r = requests.get(
+            f"{UW_BASE_URL}/api/stock/{ticker}/spot-exposures/strike",
+            headers=headers,
+            timeout=10,
+        )
+        if r.ok:
+            rows = r.json().get("data", [])
+            if rows:
+                best_c = max(rows, key=lambda x: _safe_float(x.get("call_gamma_oi"), 0.0) or 0.0)
+                best_p = min(rows, key=lambda x: _safe_float(x.get("put_gamma_oi"), 0.0) or 0.0)
+                out["uw_gex_call_magnet"] = _safe_float(best_c.get("strike"), None)
+                out["uw_gex_put_magnet"] = _safe_float(best_p.get("strike"), None)
+    except Exception:
+        pass
+    time.sleep(UW_REQUEST_SLEEP_SEC)
+
+    # 7. Net Premium Ticks (/api/stock/{ticker}/net-prem-ticks)
+    try:
+        r = requests.get(f"{UW_BASE_URL}/api/stock/{ticker}/net-prem-ticks", headers=headers, timeout=10)
+        if r.ok:
+            ticks = r.json().get("data", [])
+            if ticks:
+                latest = ticks[-1]
+                nc = _safe_float(latest.get("net_call_premium"), None)
+                np_ = _safe_float(latest.get("net_put_premium"), None)
+                if nc is not None:
+                    out["uw_net_call_prem_tick"] = round(nc, 0)
+                if np_ is not None:
+                    out["uw_net_put_prem_tick"] = round(np_, 0)
+    except Exception:
+        pass
+
+    _uw_cache[ticker] = out
+    return out
+
+
+def enrich_dataframe_with_uw(df: pd.DataFrame) -> pd.DataFrame:
+    """Appends Unusual Whales columns to df and exports a compact deep-dive CSV when enabled."""
+    uw_cols = [
+        "uw_market_tide", "uw_net_flow_bias", "uw_bull_prem", "uw_bear_prem",
+        "uw_sweep_count", "uw_iv_rank", "uw_opt_call_vol", "uw_opt_put_vol",
+        "uw_dp_prints", "uw_dp_notional", "uw_call_gex", "uw_put_gex",
+        "uw_gex_call_magnet", "uw_gex_put_magnet",
+        "uw_net_call_prem_tick", "uw_net_put_prem_tick",
+    ]
+    tide = get_uw_market_tide()
+    if df.empty or not _uw_enabled():
+        for c in uw_cols:
+            df[c] = tide if c == "uw_market_tide" else ("N/A" if c == "uw_net_flow_bias" else None)
+        return df
+
+    records = []
+    for t in df["ticker"].astype(str):
+        rec = get_uw_enrichment(t)
+        rec["uw_market_tide"] = tide
+        records.append(rec)
+
+    df_uw = pd.DataFrame(records, index=df.index)
+    df_merged = pd.concat([df, df_uw], axis=1)
+
+    deep_cols = ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal"] + uw_cols
+    keep_cols = [c for c in deep_cols if c in df_merged.columns]
+    df_merged[keep_cols].drop_duplicates(subset=["ticker"]).to_csv(UW_DEEP_DIVE_CSV, index=False)
+    print(f"Saved Unusual Whales deep-dive for {df_merged['ticker'].nunique()} unique ticker(s) -> {UW_DEEP_DIVE_CSV}")
+    return df_merged
 
 
 def _norm_cdf(x: float) -> float:
@@ -1670,10 +1922,11 @@ def main() -> None:
     mkt_trend = get_market_trend()
     vix_level, vix_5d_chg_pct = get_vix_context()
     quote_status, market_open = get_quote_status()
+    uw_status = "ENABLED" if _uw_enabled() else "OFF (no UW_API_KEY)"
     print(
-        f"Market Trend: {mkt_trend} | VIX: {vix_level} ({vix_5d_chg_pct:+.1f}% 5d) | Quote Status: {quote_status}\n"
+        f"Market Trend: {mkt_trend} | VIX: {vix_level} ({vix_5d_chg_pct:+.1f}% 5d) | Quote Status: {quote_status} | UW API: {uw_status}\n"
         if vix_5d_chg_pct is not None
-        else f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status}\n"
+        else f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status} | UW API: {uw_status}\n"
     )
 
     for i, ticker in enumerate(TICKERS):
@@ -1959,6 +2212,14 @@ def main() -> None:
         "vix_level", "vix_5d_chg_pct", "ma50_pct", "ma200_pct", "short_pct_float",
         "pc_vol_ratio", "call_wall", "put_wall",
     ]
+    uw_cols = [
+        "uw_market_tide", "uw_net_flow_bias", "uw_bull_prem", "uw_bear_prem",
+        "uw_sweep_count", "uw_iv_rank", "uw_opt_call_vol", "uw_opt_put_vol",
+        "uw_dp_prints", "uw_dp_notional", "uw_call_gex", "uw_put_gex",
+        "uw_gex_call_magnet", "uw_gex_put_magnet",
+        "uw_net_call_prem_tick", "uw_net_put_prem_tick",
+    ]
+
     if filtered_signals:
         df_out = pd.DataFrame(filtered_signals).sort_values(
             by=["score", "confluence_count"], ascending=[False, False]
@@ -1968,15 +2229,16 @@ def main() -> None:
             df_out = df_out[df_out["is_best_tf_for_ticker"] == True].copy()
 
         df_out = df_out[cols]
+        df_out = enrich_dataframe_with_uw(df_out)
         df_out.to_csv(OUTPUT_CSV, index=False)
         print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({new_signals_count} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "is_new"]
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "uw_net_flow_bias", "is_new"]
             ].head(30).to_string(index=False)
         )
     else:
-        pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
+        pd.DataFrame(columns=cols + uw_cols).to_csv(OUTPUT_CSV, index=False)
         print("No qualifying 7-60 DTE RSI divergences found.")
 
     if seen_dirty:
