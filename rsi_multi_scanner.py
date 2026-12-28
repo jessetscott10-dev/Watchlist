@@ -104,6 +104,8 @@ SHORT_REQUIRE_ACTIONABLE = True     # Only BOS + MA confirmed setups enter 7-14 
 # Core Swing / Position Liquidity & Slippage Guardrails (15-60 DTE)
 MAX_SPREAD_PCT = 10.0
 MAX_NET_SPREAD_SLIPPAGE_PCT = 10.0
+ACTIONABLE_MAX_SPREAD_PCT = 15.0    # Downgrade ACTIONABLE -> CAUTION_QUOTE if wider than this
+ACTIONABLE_MAX_SLIP_PCT = 15.0      # Downgrade ACTIONABLE -> CAUTION_QUOTE if slippage wider than this
 MIN_POP_PCT = 35.0
 MIN_OPEN_INTEREST = 50
 MIN_OPTION_MID = 0.05
@@ -129,7 +131,7 @@ NO_EARNINGS_TICKERS = {
     "IBIT", "SMH",
 }
 
-NO_OPTIONS_TICKERS = {"^VIX", "DX-Y.NYB", "BTC-USD", "ETH-USD", "SOL-USD"}
+NO_OPTIONS_TICKERS = {"^VIX", "DX-Y.NYB", "BTC-USD", "ETH-USD", "SOL-USD", "HYG", "JNK"}
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
@@ -1150,7 +1152,7 @@ def suggest_option_play(
     }
 
     if ticker in NO_OPTIONS_TICKERS or ticker.startswith("^"):
-        base["play_text"] = "INDEX / MACRO ONLY (Skip Options)"
+        base["play_text"] = "INDEX / MACRO / ILLIQUID ETF (Skip Options)"
         return base
 
     expiries = _get_expiries(ticker)
@@ -1511,6 +1513,14 @@ def compute_score(s: dict) -> int:
         elif rr < 1.0:
             score -= 3
 
+    # Reward/penalize breakeven-adjusted option R:R at Target 1
+    opt_rr_t1 = s.get("opt_rr_to_t1")
+    if opt_rr_t1 is not None:
+        if opt_rr_t1 < 0:
+            score -= 8
+        elif opt_rr_t1 >= 0.5:
+            score += 5
+
     if s.get("sr_check", "").startswith("WALL!"):
         score -= 5
 
@@ -1724,8 +1734,8 @@ def main() -> None:
                 max_dte=b_max,
                 target_dte=b_target,
             )
-            if opt_res["opt_exp"] is None:
-                funnel["drop_no_dte"] += 1
+            if opt_res["opt_exp"] is None or opt_res["opt_structure"] == "NONE" or opt_res["action_status"] == "NONE":
+                funnel["drop_no_dte_or_chain"] += 1
                 continue
 
             opt_info = opt_res["opt_info"]
@@ -1752,8 +1762,8 @@ def main() -> None:
                 s["iv_pct"] = opt_info["iv_pct"]
                 s["iv_skew"] = opt_info["iv_skew"]
 
-            if opt_res["opt_exp"] is None:
-                funnel["drop_no_dte"] += 1
+            if opt_res["opt_exp"] is None or opt_res["opt_structure"] == "NONE" or opt_res["action_status"] == "NONE":
+                funnel["drop_no_dte_or_chain"] += 1
                 continue
 
             earn = opt_res["earn_info"]
@@ -1762,7 +1772,7 @@ def main() -> None:
                 continue
 
             if HARD_FILTER_SWING_DTE and not (b_min <= opt_res["dte"] <= b_max):
-                funnel["drop_no_dte"] += 1
+                funnel["drop_no_dte_or_chain"] += 1
                 continue
 
             if s["iv_pct"] is not None:
@@ -1829,10 +1839,12 @@ def main() -> None:
             s["vega"] = opt_res["vega"]
             s["edge_check"] = opt_res["edge_check"]
 
-            # Downgrade broken quotes or zero-OI rows out of ACTIONABLE
+            # Downgrade broken quotes, zero-OI, or overly wide/slippy rows out of ACTIONABLE
             severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
             has_severe_quote = (
                 (s.get("oi") == 0)
+                or (s.get("spread_pct") is not None and s["spread_pct"] > ACTIONABLE_MAX_SPREAD_PCT)
+                or (s.get("net_spread_slippage_pct") is not None and s["net_spread_slippage_pct"] > ACTIONABLE_MAX_SLIP_PCT)
                 or any(m in s["best_option_play"] for m in severe_quote_markers)
             )
             if has_severe_quote and s["action_status"] == "ACTIONABLE":
