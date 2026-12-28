@@ -87,7 +87,24 @@ MAX_WEEKS_AFTER_P2 = 10.0
 
 RISK_FREE_RATE = 0.04
 
-# Tighter Liquidity & Slippage Guardrails
+# Multi-Bucket DTE Window (7 to 60 DTE)
+MIN_DTE_FLOOR = 7
+MAX_DTE_CAP = 60
+
+DTE_BUCKETS = [
+    ("SHORT_7_14", 7, 14, 10),
+    ("SWING_15_45", 15, 44, 30),
+    ("POS_45_60", 45, 60, 50),
+]
+
+# Stricter guardrails specifically for 7-14 DTE tactical trades
+SHORT_MAX_SPREAD_PCT = 6.0
+SHORT_MAX_NET_SLIPPAGE_PCT = 8.0
+SHORT_MIN_OI = 200
+SHORT_MIN_POP_PCT = 40.0
+SHORT_REQUIRE_ACTIONABLE = True     # Only BOS + MA confirmed setups enter 7-14 DTE
+
+# Core Swing / Position Liquidity & Slippage Guardrails (15-60 DTE)
 MAX_SPREAD_PCT = 10.0
 MAX_NET_SPREAD_SLIPPAGE_PCT = 10.0
 MIN_POP_PCT = 35.0
@@ -98,36 +115,16 @@ WALL_MAX_PCT_FROM_SPOT = 0.15
 MAX_SKEW_LEG_SPREAD_PCT = 50.0
 MIN_IV_PCT = 1.0
 MAX_IV_PCT = 400.0
-MIN_DTE_FLOOR = 15
-MAX_DTE_CAP = 45
 HARD_FILTER_SWING_DTE = True
 PREFER_PRE_EARNINGS_EXP = True
 SKIP_EARNINGS_IN_DTE = False
-KEEP_BEST_TF_ONLY = True
+KEEP_BEST_TF_ONLY = True            # Keeps best TF per (ticker, dte_bucket)
 MIN_EARN_BUFFER_DAYS = 7
 MIN_IV_LOG_DAYS = 20
 HIDE_ILLIQUID_PLAYS = False
 FETCH_SHORT_INTEREST = True
 REQUEST_SLEEP_SEC = 0.35
 RETRY_SLEEP_SEC = 2.0
-
-TF_TARGET_DTE = {
-    "30M": 28,
-    "1H":  30,
-    "2H":  35,
-    "4H":  38,
-    "1D":  42,
-    "1W":  45,
-}
-
-TF_DTE_LABEL = {
-    "30M": "21-35 DTE",
-    "1H":  "21-38 DTE",
-    "2H":  "28-42 DTE",
-    "4H":  "30-45 DTE",
-    "1D":  "35-45 DTE",
-    "1W":  "35-45 DTE",
-}
 
 NO_EARNINGS_TICKERS = {
     "QQQ", "IWM", "SPY", "XLE", "XLF", "TLT", "DIA", "REMX", "GLD", "SLV",
@@ -1076,11 +1073,12 @@ def _edge_check_info(
     be_pct: float | None,
     exp_move_dte_pct: float | None,
     pop_approx: float | None = None,
+    min_pop: float = MIN_POP_PCT,
 ) -> tuple[str, float | None]:
     if be_pct is None or exp_move_dte_pct is None or exp_move_dte_pct <= 0:
         return "N/A", None
     ratio = abs(be_pct) / exp_move_dte_pct
-    if pop_approx is not None and pop_approx < MIN_POP_PCT:
+    if pop_approx is not None and pop_approx < min_pop:
         return "Low POP", round(ratio, 2)
     if ratio <= 0.80:
         return "Realistic", round(ratio, 2)
@@ -1098,8 +1096,17 @@ def suggest_option_play(
     ma_confirm: str,
     confluence_count: int = 1,
     iv_rank: float | None = None,
+    dte_bucket: str = "SWING_15_45",
+    min_dte: int = 15,
+    max_dte: int = 44,
+    target_dte: int = 30,
 ) -> dict:
-    target_dte = TF_TARGET_DTE.get(timeframe, 30)
+    is_short_dte = (dte_bucket == "SHORT_7_14")
+    use_max_sprd = SHORT_MAX_SPREAD_PCT if is_short_dte else MAX_SPREAD_PCT
+    use_max_slip = SHORT_MAX_NET_SLIPPAGE_PCT if is_short_dte else MAX_NET_SPREAD_SLIPPAGE_PCT
+    use_min_oi = SHORT_MIN_OI if is_short_dte else MIN_OPEN_INTEREST
+    use_min_pop = SHORT_MIN_POP_PCT if is_short_dte else MIN_POP_PCT
+
     direction = "bull" if "BULLISH" in signal else "bear"
     is_bull = direction == "bull"
     opt_char = "C" if is_bull else "P"
@@ -1155,10 +1162,10 @@ def suggest_option_play(
 
     earn_dt = _get_ticker_calendar(ticker)["earnings_date"]
     expiry, actual_dte = _pick_expiry_for_dte(
-        expiries, target_dte, min_dte=MIN_DTE_FLOOR, max_dte=MAX_DTE_CAP, earn_date=earn_dt
+        expiries, target_dte, min_dte=min_dte, max_dte=max_dte, earn_date=earn_dt
     )
     if expiry is None:
-        base["play_text"] = "No expiry inside 15-45 DTE window"
+        base["play_text"] = f"No expiry inside {min_dte}-{max_dte} DTE window"
         return base
 
     base["opt_exp"] = expiry
@@ -1207,7 +1214,10 @@ def suggest_option_play(
         for off in offsets:
             cand = start_idx + off
             if 0 <= cand < len(df_opt):
-                ok, _, _ = _validate_leg_quote(df_opt.iloc[cand], current_price, opt_type, check_liquidity=True)
+                ok, _, _ = _validate_leg_quote(
+                    df_opt.iloc[cand], current_price, opt_type,
+                    check_liquidity=True, max_sprd=use_max_sprd, min_oi=use_min_oi
+                )
                 if ok:
                     return cand
         return start_idx
@@ -1226,7 +1236,10 @@ def suggest_option_play(
         prefix = "EARLY: "
 
     def populate_single(row: pd.Series, prefix_str: str, allow_high_conv: bool = False, note_suffix: str = "") -> dict:
-        ok, flags, m = _validate_leg_quote(row, current_price, opt_type, check_liquidity=True)
+        ok, flags, m = _validate_leg_quote(
+            row, current_price, opt_type,
+            check_liquidity=True, max_sprd=use_max_sprd, min_oi=use_min_oi
+        )
         strike = m["strike"]
         px = m["mid"]
         leg_iv = m["iv_decimal"] or ((iv or 0.0) / 100.0)
@@ -1236,7 +1249,7 @@ def suggest_option_play(
         be = strike + px if is_bull else strike - px
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and px > 0 else None
         pop_approx = _calc_pop_approx(current_price, be, T, leg_iv, opt_type) if px > 0 else None
-        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx)
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx, min_pop=use_min_pop)
         vol_oi_num, vol_oi_lbl = _vol_oi(m["vol"], m["oi"])
 
         is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok and not earn_tight)
@@ -1292,13 +1305,22 @@ def suggest_option_play(
 
         short_row = cands.iloc[0]
         for _, crow in cands.head(6).iterrows():
-            ok_s, _, ms_try = _validate_leg_quote(crow, current_price, opt_type, check_liquidity=True)
+            ok_s, _, ms_try = _validate_leg_quote(
+                crow, current_price, opt_type,
+                check_liquidity=True, max_sprd=use_max_sprd, min_oi=use_min_oi
+            )
             if ok_s and ms_try["strike"] != long_strike:
                 short_row = crow
                 break
 
-        ok_l, flags_l, ml = _validate_leg_quote(long_row, current_price, opt_type, check_liquidity=True)
-        ok_s, flags_s, ms = _validate_leg_quote(short_row, current_price, opt_type, check_liquidity=True)
+        ok_l, flags_l, ml = _validate_leg_quote(
+            long_row, current_price, opt_type,
+            check_liquidity=True, max_sprd=use_max_sprd, min_oi=use_min_oi
+        )
+        ok_s, flags_s, ms = _validate_leg_quote(
+            short_row, current_price, opt_type,
+            check_liquidity=True, max_sprd=use_max_sprd, min_oi=use_min_oi
+        )
 
         short_strike = ms["strike"]
         width = abs(short_strike - long_strike)
@@ -1318,7 +1340,7 @@ def suggest_option_play(
         if debit >= MIN_OPTION_MID and ml["ask"] > 0 and ms["bid"] > 0:
             nat_debit = ml["ask"] - ms["bid"]
             net_spread_slippage_pct = round(((nat_debit - debit) / debit) * 100.0, 1)
-            if net_spread_slippage_pct > MAX_NET_SPREAD_SLIPPAGE_PCT:
+            if net_spread_slippage_pct > use_max_slip:
                 spread_flags.append(f"High Slip {net_spread_slippage_pct:.1f}%!")
                 ok_all = False
 
@@ -1346,7 +1368,7 @@ def suggest_option_play(
         net_g = {k: _clean_zero(gl[k] - gs[k], 1e-5) for k in gl}
         theta_pct_daily = (abs(net_g["theta"]) / debit * 100.0) if debit >= MIN_OPTION_MID else None
         pop_approx = _calc_pop_approx(current_price, be, T, l_iv, opt_type) if debit > 0 else None
-        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx)
+        edge_lbl, be_vs_exp = _edge_check_info(be_pct, exp_dte_pct, pop_approx, min_pop=use_min_pop)
 
         is_hc = bool(allow_high_conv and bos_ok and ma_ok and aligned and confluence_count >= 2 and ok_all and not earn_tight)
         conv = " (High Conv.)" if is_hc else ""
@@ -1418,6 +1440,9 @@ def suggest_option_play(
 def compute_score(s: dict) -> int:
     score = 0
     is_bull = "BULLISH" in s["signal"]
+    is_short_dte = (s.get("dte_bucket") == "SHORT_7_14")
+    use_min_oi = SHORT_MIN_OI if is_short_dte else MIN_OPEN_INTEREST
+    use_max_sprd = SHORT_MAX_SPREAD_PCT if is_short_dte else MAX_SPREAD_PCT
 
     if s["bos_confirm"].startswith("CONFIRMED"):
         score += 15
@@ -1464,9 +1489,9 @@ def compute_score(s: dict) -> int:
 
     oi = s.get("oi")
     sprd = s.get("spread_pct")
-    if oi is not None and oi >= MIN_OPEN_INTEREST:
+    if oi is not None and oi >= use_min_oi:
         score += 10
-    if sprd is not None and sprd <= MAX_SPREAD_PCT:
+    if sprd is not None and sprd <= use_max_sprd:
         score += 10
     elif sprd is not None and sprd <= 20.0:
         score += 4
@@ -1491,6 +1516,14 @@ def compute_score(s: dict) -> int:
 
     if s.get("sr_check", "").startswith("WALL!"):
         score -= 5
+
+    # Theta-decay efficiency penalty for 7-14 DTE contracts
+    th_pct = s.get("theta_pct_daily")
+    if is_short_dte and th_pct is not None:
+        if th_pct > 5.0:
+            score -= 10
+        elif th_pct > 3.0:
+            score -= 5
 
     return max(0, min(100, score))
 
@@ -1686,29 +1719,19 @@ def main() -> None:
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     filtered_signals = []
-    for s in all_signals:
-        df_1d = _daily_df_cache.get(s["ticker"])
+    for s_base in all_signals:
+        df_1d = _daily_df_cache.get(s_base["ticker"])
 
-        opt_res = suggest_option_play(
-            ticker=s["ticker"],
-            current_price=s["current_price"],
-            timeframe=s["timeframe"],
-            signal=s["signal"],
-            bos_confirm=s["bos_confirm"],
-            ma_confirm=s["ma_confirm"],
-            confluence_count=s.get("confluence_count", 1),
-            iv_rank=None,
-        )
-        if opt_res["opt_exp"] is None:
-            funnel["drop_no_dte"] += 1
-            continue
+        for bucket_name, b_min, b_max, b_target in DTE_BUCKETS:
+            s = dict(s_base)
+            s["dte_bucket"] = bucket_name
 
-        opt_info = opt_res["opt_info"]
-        s["iv_pct"] = opt_info["iv_pct"]
-        s["iv_skew"] = opt_info["iv_skew"]
-        vol_m = get_vol_metrics(df_1d, s["iv_pct"])
+            # On 7-14 DTE, only allow fully confirmed (BOS + MA) setups
+            if bucket_name == "SHORT_7_14" and SHORT_REQUIRE_ACTIONABLE:
+                if not (s["bos_confirm"].startswith("CONFIRMED") and "(YES)" in s["ma_confirm"]):
+                    funnel["drop_short_unconfirmed"] += 1
+                    continue
 
-        if vol_m["iv_rank_num"] is not None and (vol_m["iv_rank_num"] >= 70.0 or vol_m["iv_rank_num"] < 30.0):
             opt_res = suggest_option_play(
                 ticker=s["ticker"],
                 current_price=s["current_price"],
@@ -1717,184 +1740,212 @@ def main() -> None:
                 bos_confirm=s["bos_confirm"],
                 ma_confirm=s["ma_confirm"],
                 confluence_count=s.get("confluence_count", 1),
-                iv_rank=vol_m["iv_rank_num"],
+                iv_rank=None,
+                dte_bucket=bucket_name,
+                min_dte=b_min,
+                max_dte=b_max,
+                target_dte=b_target,
             )
+            if opt_res["opt_exp"] is None:
+                funnel["drop_no_dte"] += 1
+                continue
+
             opt_info = opt_res["opt_info"]
             s["iv_pct"] = opt_info["iv_pct"]
             s["iv_skew"] = opt_info["iv_skew"]
+            vol_m = get_vol_metrics(df_1d, s["iv_pct"])
 
-        if opt_res["opt_exp"] is None:
-            funnel["drop_no_dte"] += 1
-            continue
+            if vol_m["iv_rank_num"] is not None and (vol_m["iv_rank_num"] >= 70.0 or vol_m["iv_rank_num"] < 30.0):
+                opt_res = suggest_option_play(
+                    ticker=s["ticker"],
+                    current_price=s["current_price"],
+                    timeframe=s["timeframe"],
+                    signal=s["signal"],
+                    bos_confirm=s["bos_confirm"],
+                    ma_confirm=s["ma_confirm"],
+                    confluence_count=s.get("confluence_count", 1),
+                    iv_rank=vol_m["iv_rank_num"],
+                    dte_bucket=bucket_name,
+                    min_dte=b_min,
+                    max_dte=b_max,
+                    target_dte=b_target,
+                )
+                opt_info = opt_res["opt_info"]
+                s["iv_pct"] = opt_info["iv_pct"]
+                s["iv_skew"] = opt_info["iv_skew"]
 
-        earn = opt_res["earn_info"]
-        if SKIP_EARNINGS_IN_DTE and earn.get("earn_in_dte"):
-            funnel["drop_earn"] += 1
-            continue
+            if opt_res["opt_exp"] is None:
+                funnel["drop_no_dte"] += 1
+                continue
 
-        if HARD_FILTER_SWING_DTE and not (MIN_DTE_FLOOR <= opt_res["dte"] <= MAX_DTE_CAP):
-            funnel["drop_no_dte"] += 1
-            continue
+            earn = opt_res["earn_info"]
+            if SKIP_EARNINGS_IN_DTE and earn.get("earn_in_dte"):
+                funnel["drop_earn"] += 1
+                continue
 
-        if s["iv_pct"] is not None:
-            daily_iv_to_log[s["ticker"]] = s["iv_pct"]
+            if HARD_FILTER_SWING_DTE and not (b_min <= opt_res["dte"] <= b_max):
+                funnel["drop_no_dte"] += 1
+                continue
 
-        s["options_flow"] = opt_info["flow_str"]
-        s["exp_move_dte_pct"] = opt_info["exp_move_dte_pct"]
-        s["exp_move_src"] = opt_info["exp_move_src"]
-        s["pc_vol_ratio"] = opt_info["pc_vol_ratio"]
-        s["call_wall"] = opt_info["call_wall"]
-        s["put_wall"] = opt_info["put_wall"]
+            if s["iv_pct"] is not None:
+                daily_iv_to_log[s["ticker"]] = s["iv_pct"]
 
-        s["hv_30"] = vol_m["hv_30"]
-        s["iv_hv_ratio"] = vol_m["iv_hv_ratio"]
-        s["hv_rank_1y"] = vol_m["hv_rank_1y"]
-        s["iv_pct_rank_hist"] = _get_hist_iv_percentile(s["ticker"], s["iv_pct"])
-        s["iv_rank"] = vol_m["iv_rank"]
+            s["options_flow"] = opt_info["flow_str"]
+            s["exp_move_dte_pct"] = opt_info["exp_move_dte_pct"]
+            s["exp_move_src"] = opt_info["exp_move_src"]
+            s["pc_vol_ratio"] = opt_info["pc_vol_ratio"]
+            s["call_wall"] = opt_info["call_wall"]
+            s["put_wall"] = opt_info["put_wall"]
 
-        _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
-        s["rs_vs_spy"] = rs_lbl
+            s["hv_30"] = vol_m["hv_30"]
+            s["iv_hv_ratio"] = vol_m["iv_hv_ratio"]
+            s["hv_rank_1y"] = vol_m["hv_rank_1y"]
+            s["iv_pct_rank_hist"] = _get_hist_iv_percentile(s["ticker"], s["iv_pct"])
+            s["iv_rank"] = vol_m["iv_rank"]
 
-        dctx = get_daily_context(df_1d, s["current_price"])
-        s["atr_14_pct"] = dctx["atr_14_pct"]
-        s["ma50_pct"] = dctx["ma50_pct"]
-        s["ma200_pct"] = dctx["ma200_pct"]
+            _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
+            s["rs_vs_spy"] = rs_lbl
 
-        s["best_option_play"] = opt_res["play_text"]
-        s["action_status"] = opt_res["action_status"]
-        s["opt_structure"] = opt_res["opt_structure"]
-        s["opt_exp"] = opt_res["opt_exp"]
-        s["opt_dte"] = opt_res["dte"]
-        s["opt_type"] = opt_res["opt_type"]
-        s["opt_long_strike"] = opt_res["opt_long_strike"]
-        s["opt_short_strike"] = opt_res["opt_short_strike"]
-        s["opt_bid"] = opt_res["opt_bid"]
-        s["opt_ask"] = opt_res["opt_ask"]
-        s["opt_mid"] = opt_res["opt_mid"]
-        s["opt_vol"] = opt_res["opt_vol"]
-        s["short_leg_oi"] = opt_res["short_leg_oi"]
-        s["short_leg_vol"] = opt_res["short_leg_vol"]
-        s["short_leg_bid"] = opt_res["short_leg_bid"]
-        s["short_leg_ask"] = opt_res["short_leg_ask"]
-        s["short_leg_spread_pct"] = opt_res["short_leg_spread_pct"]
-        s["net_spread_slippage_pct"] = opt_res["net_spread_slippage_pct"]
-        s["max_profit"] = opt_res["max_profit"]
-        s["debit_rr_ratio"] = opt_res["debit_rr_ratio"]
-        s["wide_leg"] = opt_res["wide_leg"]
-        s["be_pct"] = opt_res["be_pct"]
-        s["be_vs_exp_dte"] = opt_res["be_vs_exp_dte"]
-        s["pop_approx"] = opt_res["pop_approx"]
-        s["be_in_atrs"] = (
-            round(abs(s["be_pct"]) / s["atr_14_pct"], 2)
-            if (s["be_pct"] is not None and s["atr_14_pct"] and s["atr_14_pct"] > 0)
-            else None
-        )
-        s["oi"] = opt_res["oi"]
-        s["vol_oi_num"] = opt_res["vol_oi_num"]
-        s["vol_oi_ratio"] = opt_res["vol_oi_ratio"]
-        s["spread_pct"] = opt_res["spread_pct"]
-        s["delta"] = opt_res["delta"]
-        s["gamma"] = opt_res["gamma"]
-        s["theta"] = opt_res["theta"]
-        s["theta_pct_daily"] = opt_res["theta_pct_daily"]
-        s["vega"] = opt_res["vega"]
-        s["edge_check"] = opt_res["edge_check"]
+            dctx = get_daily_context(df_1d, s["current_price"])
+            s["atr_14_pct"] = dctx["atr_14_pct"]
+            s["ma50_pct"] = dctx["ma50_pct"]
+            s["ma200_pct"] = dctx["ma200_pct"]
 
-        # Downgrade broken quotes or zero-OI rows out of ACTIONABLE
-        severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
-        has_severe_quote = (
-            (s.get("oi") == 0)
-            or any(m in s["best_option_play"] for m in severe_quote_markers)
-        )
-        if has_severe_quote and s["action_status"] == "ACTIONABLE":
-            s["action_status"] = "CAUTION_QUOTE"
+            s["best_option_play"] = opt_res["play_text"]
+            s["action_status"] = opt_res["action_status"]
+            s["opt_structure"] = opt_res["opt_structure"]
+            s["opt_exp"] = opt_res["opt_exp"]
+            s["opt_dte"] = opt_res["dte"]
+            s["opt_type"] = opt_res["opt_type"]
+            s["opt_long_strike"] = opt_res["opt_long_strike"]
+            s["opt_short_strike"] = opt_res["opt_short_strike"]
+            s["opt_bid"] = opt_res["opt_bid"]
+            s["opt_ask"] = opt_res["opt_ask"]
+            s["opt_mid"] = opt_res["opt_mid"]
+            s["opt_vol"] = opt_res["opt_vol"]
+            s["short_leg_oi"] = opt_res["short_leg_oi"]
+            s["short_leg_vol"] = opt_res["short_leg_vol"]
+            s["short_leg_bid"] = opt_res["short_leg_bid"]
+            s["short_leg_ask"] = opt_res["short_leg_ask"]
+            s["short_leg_spread_pct"] = opt_res["short_leg_spread_pct"]
+            s["net_spread_slippage_pct"] = opt_res["net_spread_slippage_pct"]
+            s["max_profit"] = opt_res["max_profit"]
+            s["debit_rr_ratio"] = opt_res["debit_rr_ratio"]
+            s["wide_leg"] = opt_res["wide_leg"]
+            s["be_pct"] = opt_res["be_pct"]
+            s["be_vs_exp_dte"] = opt_res["be_vs_exp_dte"]
+            s["pop_approx"] = opt_res["pop_approx"]
+            s["be_in_atrs"] = (
+                round(abs(s["be_pct"]) / s["atr_14_pct"], 2)
+                if (s["be_pct"] is not None and s["atr_14_pct"] and s["atr_14_pct"] > 0)
+                else None
+            )
+            s["oi"] = opt_res["oi"]
+            s["vol_oi_num"] = opt_res["vol_oi_num"]
+            s["vol_oi_ratio"] = opt_res["vol_oi_ratio"]
+            s["spread_pct"] = opt_res["spread_pct"]
+            s["delta"] = opt_res["delta"]
+            s["gamma"] = opt_res["gamma"]
+            s["theta"] = opt_res["theta"]
+            s["theta_pct_daily"] = opt_res["theta_pct_daily"]
+            s["vega"] = opt_res["vega"]
+            s["edge_check"] = opt_res["edge_check"]
 
-        bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!", "High Slip ")
-        if HIDE_ILLIQUID_PLAYS and (not opt_res["is_liquid_valid"] or any(m in s["best_option_play"] for m in bad_markers)):
-            funnel["drop_illiquid"] += 1
-            continue
+            # Downgrade broken quotes or zero-OI rows out of ACTIONABLE
+            severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
+            has_severe_quote = (
+                (s.get("oi") == 0)
+                or any(m in s["best_option_play"] for m in severe_quote_markers)
+            )
+            if has_severe_quote and s["action_status"] == "ACTIONABLE":
+                s["action_status"] = "CAUTION_QUOTE"
 
-        sr_lbl, nearest_sr, dist_to_sr_pct = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
-        s["sr_check"] = sr_lbl
-        s["sr_price"] = nearest_sr
-        s["dist_to_sr_pct"] = dist_to_sr_pct
+            bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!", "High Slip ")
+            if HIDE_ILLIQUID_PLAYS and (not opt_res["is_liquid_valid"] or any(m in s["best_option_play"] for m in bad_markers)):
+                funnel["drop_illiquid"] += 1
+                continue
 
-        lvl = compute_trade_levels(
-            s["current_price"],
-            s["p2_price"],
-            s["direction"],
-            df_1d,
-            nearest_sr,
-            opt_info.get("exp_move_dte_pct"),
-            opt_res["dte"],
-            s["iv_pct"],
-        )
-        s.update(lvl)
+            sr_lbl, nearest_sr, dist_to_sr_pct = get_sr_context(df_1d, s["current_price"], s["direction"], s["be_pct"])
+            s["sr_check"] = sr_lbl
+            s["sr_price"] = nearest_sr
+            s["dist_to_sr_pct"] = dist_to_sr_pct
 
-        # Breakeven-adjusted Option R:R to Target 1 and Target 2
-        s["opt_rr_to_t1"] = None
-        s["opt_rr_to_t2"] = None
-        if s["opt_mid"] is not None and s["opt_mid"] >= MIN_OPTION_MID and s["opt_long_strike"] is not None:
-            for t_key, rr_key in (("target_1", "opt_rr_to_t1"), ("target_2", "opt_rr_to_t2")):
-                t_px = s.get(t_key)
-                if t_px is not None:
-                    if s["opt_type"] == "C":
-                        intrinsic_at_t = max(0.0, t_px - s["opt_long_strike"])
-                        if s["opt_structure"] == "DEBIT_SPREAD" and s["opt_short_strike"] is not None:
-                            intrinsic_at_t = min(intrinsic_at_t, max(0.0, s["opt_short_strike"] - s["opt_long_strike"]))
-                    else:
-                        intrinsic_at_t = max(0.0, s["opt_long_strike"] - t_px)
-                        if s["opt_structure"] == "DEBIT_SPREAD" and s["opt_short_strike"] is not None:
-                            intrinsic_at_t = min(intrinsic_at_t, max(0.0, s["opt_long_strike"] - s["opt_short_strike"]))
-                    net_pl = intrinsic_at_t - s["opt_mid"]
-                    s[rr_key] = round(net_pl / s["opt_mid"], 2)
+            lvl = compute_trade_levels(
+                s["current_price"],
+                s["p2_price"],
+                s["direction"],
+                df_1d,
+                nearest_sr,
+                opt_info.get("exp_move_dte_pct"),
+                opt_res["dte"],
+                s["iv_pct"],
+            )
+            s.update(lvl)
 
-        s["earnings_info"] = earn["summary"]
-        s["earn_in_dte"] = earn["earn_in_dte"]
-        s["days_to_earnings"] = earn["days_to_earnings"]
-        s["earn_buffer_days"] = earn["earn_buffer_days"]
-        s["days_to_ex_div"] = earn["days_to_ex_div"]
-        s["earnings_implied_move_pct"] = earn["earnings_implied_move_pct"]
-        s["short_pct_float"] = get_short_pct_float(s["ticker"])
+            # Breakeven-adjusted Option R:R to Target 1 and Target 2
+            s["opt_rr_to_t1"] = None
+            s["opt_rr_to_t2"] = None
+            if s["opt_mid"] is not None and s["opt_mid"] >= MIN_OPTION_MID and s["opt_long_strike"] is not None:
+                for t_key, rr_key in (("target_1", "opt_rr_to_t1"), ("target_2", "opt_rr_to_t2")):
+                    t_px = s.get(t_key)
+                    if t_px is not None:
+                        if s["opt_type"] == "C":
+                            intrinsic_at_t = max(0.0, t_px - s["opt_long_strike"])
+                            if s["opt_structure"] == "DEBIT_SPREAD" and s["opt_short_strike"] is not None:
+                                intrinsic_at_t = min(intrinsic_at_t, max(0.0, s["opt_short_strike"] - s["opt_long_strike"]))
+                        else:
+                            intrinsic_at_t = max(0.0, s["opt_long_strike"] - t_px)
+                            if s["opt_structure"] == "DEBIT_SPREAD" and s["opt_short_strike"] is not None:
+                                intrinsic_at_t = min(intrinsic_at_t, max(0.0, s["opt_long_strike"] - s["opt_short_strike"]))
+                        net_pl = intrinsic_at_t - s["opt_mid"]
+                        s[rr_key] = round(net_pl / s["opt_mid"], 2)
 
-        s["mkt_trend"] = mkt_trend
-        s["sector_trend"] = get_sector_trend(s["ticker"])
-        s["vix_level"] = vix_level
-        s["vix_5d_chg_pct"] = vix_5d_chg_pct
-        s["quote_status"] = quote_status
-        s["market_open"] = market_open
-        s["score"] = compute_score(s)
-        if s["action_status"] == "CAUTION_QUOTE":
-            s["score"] = min(s["score"], 45)
-        s["scanned_at"] = now_utc
+            s["earnings_info"] = earn["summary"]
+            s["earn_in_dte"] = earn["earn_in_dte"]
+            s["days_to_earnings"] = earn["days_to_earnings"]
+            s["earn_buffer_days"] = earn["earn_buffer_days"]
+            s["days_to_ex_div"] = earn["days_to_ex_div"]
+            s["earnings_implied_move_pct"] = earn["earnings_implied_move_pct"]
+            s["short_pct_float"] = get_short_pct_float(s["ticker"])
 
-        sig_id = f"{s['ticker']}_{s['timeframe']}_{s['signal']}_{s['div_type']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
-        if sig_id not in seen:
-            s["is_new"] = True
-            s["first_seen_price"] = s["current_price"]
-            s["pct_since_signal"] = 0.0
-            seen[sig_id] = {"first_seen_at": now_utc, "first_seen_price": s["current_price"]}
-            seen_dirty = True
-            new_signals.append(s)
-        else:
-            s["is_new"] = False
-            meta = seen.get(sig_id, {})
-            fsp = _safe_float(meta.get("first_seen_price"), None)
-            if fsp is None:
-                fsp = s["current_price"]
-                seen[sig_id] = {"first_seen_at": meta.get("first_seen_at") or now_utc, "first_seen_price": fsp}
+            s["mkt_trend"] = mkt_trend
+            s["sector_trend"] = get_sector_trend(s["ticker"])
+            s["vix_level"] = vix_level
+            s["vix_5d_chg_pct"] = vix_5d_chg_pct
+            s["quote_status"] = quote_status
+            s["market_open"] = market_open
+            s["score"] = compute_score(s)
+            if s["action_status"] == "CAUTION_QUOTE":
+                s["score"] = min(s["score"], 45)
+            s["scanned_at"] = now_utc
+
+            sig_id = f"{s['ticker']}_{bucket_name}_{s['timeframe']}_{s['signal']}_{s['div_type']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
+            if sig_id not in seen:
+                s["is_new"] = True
+                s["first_seen_price"] = s["current_price"]
+                s["pct_since_signal"] = 0.0
+                seen[sig_id] = {"first_seen_at": now_utc, "first_seen_price": s["current_price"]}
                 seen_dirty = True
-            s["first_seen_price"] = round(fsp, 2)
-            s["pct_since_signal"] = round(((s["current_price"] - fsp) / fsp) * 100.0, 2) if fsp > 0 else 0.0
+                new_signals.append(s)
+            else:
+                s["is_new"] = False
+                meta = seen.get(sig_id, {})
+                fsp = _safe_float(meta.get("first_seen_price"), None)
+                if fsp is None:
+                    fsp = s["current_price"]
+                    seen[sig_id] = {"first_seen_at": meta.get("first_seen_at") or now_utc, "first_seen_price": fsp}
+                    seen_dirty = True
+                s["first_seen_price"] = round(fsp, 2)
+                s["pct_since_signal"] = round(((s["current_price"] - fsp) / fsp) * 100.0, 2) if fsp > 0 else 0.0
 
-        filtered_signals.append(s)
-        funnel["kept"] += 1
+            filtered_signals.append(s)
+            funnel["kept"] += 1
 
     _append_iv_log(daily_iv_to_log)
     print("FUNNEL:", dict(funnel))
 
     cols = [
-        "score", "action_status", "is_best_tf_for_ticker",
+        "score", "action_status", "dte_bucket", "is_best_tf_for_ticker",
         "ticker", "timeframe", "signal", "div_type", "mtf_confluence",
         "bos_confirm", "ma_confirm", "sr_check", "vol_confirm",
         "iv_rank", "rs_vs_spy",
@@ -1922,44 +1973,45 @@ def main() -> None:
         df_out = pd.DataFrame(filtered_signals).sort_values(
             by=["score", "confluence_count"], ascending=[False, False]
         )
-        df_out["is_best_tf_for_ticker"] = ~df_out.duplicated(subset=["ticker"], keep="first")
+        df_out["is_best_tf_for_ticker"] = ~df_out.duplicated(subset=["ticker", "dte_bucket"], keep="first")
         if KEEP_BEST_TF_ONLY:
             df_out = df_out[df_out["is_best_tf_for_ticker"] == True].copy()
 
         df_out = df_out[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(df_out)} unique playable divergence(s) ({len(new_signals)} new) — sorted by Score:\n")
+        print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({len(new_signals)} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "ticker", "timeframe", "signal", "div_type", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "net_spread_slippage_pct", "earnings_implied_move_pct", "is_new"]
-            ].head(25).to_string(index=False)
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "is_new"]
+            ].head(30).to_string(index=False)
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print("No qualifying 15-45 DTE RSI divergences found.")
+        print("No qualifying 7-60 DTE RSI divergences found.")
 
     if seen_dirty:
         save_seen(seen)
 
     if new_signals:
         if KEEP_BEST_TF_ONLY:
-            seen_t = set()
+            seen_tb = set()
             dedup_new = []
             for s in sorted(new_signals, key=lambda x: (-x["score"], -x["confluence_count"])):
-                if s["ticker"] not in seen_t:
-                    seen_t.add(s["ticker"])
+                k = (s["ticker"], s["dte_bucket"])
+                if k not in seen_tb:
+                    seen_tb.add(k)
                     dedup_new.append(s)
             new_signals = dedup_new
         else:
             new_signals.sort(key=lambda x: (-x["score"], -x["confluence_count"]))
 
         lines = [
-            f"RSI Multi-TF Scanner v5 ({now_utc}) — Quote Status: {quote_status} (market_open={market_open})",
+            f"RSI Multi-TF Scanner v6 (7-60 DTE) ({now_utc}) — Quote Status: {quote_status} (market_open={market_open})",
             f"Market Trend: {mkt_trend} | VIX: {vix_level} (5d: {vix_5d_chg_pct}%)\n",
         ]
         for s in new_signals:
             lines.append(
-                f"[{s['score']} | {s['action_status']}] {s['ticker']} ({s['timeframe']}) {s['signal']} ({s['div_type']}) [{s['mtf_confluence']}] | "
+                f"[{s['score']} | {s['action_status']} | {s['dte_bucket']}] {s['ticker']} ({s['timeframe']}) {s['signal']} ({s['div_type']}) [{s['mtf_confluence']}] | "
                 f"IV/HV: {s['iv_hv_ratio']} | IVR: {s['iv_rank']} | RS: {s['rs_vs_spy']} | "
                 f"SL ${s['stop_loss']} | T1 ${s['target_1']} ({s['t1_prob']}, Opt {s['opt_rr_to_t1']}x) | "
                 f"T2 ${s['target_2']} ({s['t2_prob']}, Opt {s['opt_rr_to_t2']}x) | T3 ${s['target_3']} ({s['t3_prob']}) | "
@@ -1968,7 +2020,7 @@ def main() -> None:
                 f"Play: {s['best_option_play']} ({s['age_label']})"
             )
         send_email(
-            subject=f"RSI v5 Alert: {len(new_signals)} New Setup(s) (Top Score {new_signals[0]['score']})",
+            subject=f"RSI v6 Alert (7-60 DTE): {len(new_signals)} New Setup(s) (Top Score {new_signals[0]['score']})",
             body="\n".join(lines),
         )
     else:
