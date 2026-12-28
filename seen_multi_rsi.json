@@ -3,6 +3,10 @@
     "first_seen_at": "2026-12-27 17:33 UTC",
     "first_seen_price": 345.74
   },
+  "AAPL_30M_BEARISH (SHORT)_HIDDEN_CONT_2026-12-28 14:30_2026-12-28 17:30": {
+    "first_seen_at": "2026-12-28 18:41 UTC",
+    "first_seen_price": 344.48
+  },
   "ACN_2H_BULLISH (LONG)_2026-12-16 14:00_2026-12-17 14:00": {
     "first_seen_at": null,
     "first_seen_price": null
@@ -10,6 +14,10 @@
   "ADBE_2H_BULLISH (LONG)_HIDDEN_CONT_2026-12-18 14:00_2026-12-21 18:00": {
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 207.84
+  },
+  "AMD_1H_BULLISH (LONG)_HIDDEN_CONT_2026-12-23 14:00_2026-12-28 14:00": {
+    "first_seen_at": "2026-12-28 18:41 UTC",
+    "first_seen_price": 473.36
   },
   "AMZN_1H_BEARISH (SHORT)_2026-12-23 14:00_2026-12-24 14:00": {
     "first_seen_at": "2026-12-28 14:48 UTC",
@@ -78,6 +86,10 @@
   "BAC_30M_BEARISH (SHORT)_HIDDEN_CONT_2026-12-22 14:30_2026-12-23 14:30": {
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 47.15
+  },
+  "BAC_30M_BEARISH (SHORT)_REGULAR_2026-12-23 18:30_2026-12-28 16:30": {
+    "first_seen_at": "2026-12-28 18:41 UTC",
+    "first_seen_price": 47.19
   },
   "BA_1D_BULLISH (LONG)_2026-11-20 00:00_2026-12-16 00:00": {
     "first_seen_at": "2026-12-27 17:33 UTC",
@@ -262,6 +274,10 @@
   "DIA_1W_BULLISH (LONG)_REGULAR_2026-11-20 00:00_2026-12-18 00:00": {
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 503.11
+  },
+  "FDX_30M_BEARISH (SHORT)_REGULAR_2026-12-23 14:30_2026-12-23 18:30": {
+    "first_seen_at": "2026-12-28 18:41 UTC",
+    "first_seen_price": 313.93
   },
   "GLD_1D_BULLISH_2026-10-30 00:00_2026-11-25 00:00": {
     "first_seen_at": null,
@@ -650,6 +666,10 @@
   "XLF_1W_BEARISH (SHORT)_REGULAR_2026-09-04 00:00_2026-11-06 00:00": {
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 55.97
+  },
+  "XLF_30M_BEARISH (SHORT)_REGULAR_2026-12-24 17:00_2026-12-28 15:30": {
+    "first_seen_at": "2026-12-28 18:41 UTC",
+    "first_seen_price": 56.03
   },
   "XYZ_2H_BULLISH (LONG)_HIDDEN_CONT_2026-12-18 14:00_2026-12-22 16:00": {
     "first_seen_at": "2026-12-28 15:11 UTC",
