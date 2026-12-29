@@ -28,6 +28,8 @@ TICKERS = [
     "LLY", "MRNA", "NOC", "IBIT", "SMH",
 ]
 
+SEMI_TICKERS = {"NVDA", "AMD", "INTC", "MU", "SNDK", "AVGO", "QCOM", "MRVL", "SMH"}
+
 SECTOR_NAMES = {
     "XLK": "Tech", "XLF": "Fin", "XLV": "Health", "XLE": "Energy",
     "XLY": "ConsDisc", "XLP": "Staples", "XLI": "Indus", "XLB": "Matls",
@@ -126,6 +128,7 @@ OVEREXTENDED_SCORE_CAP = 35
 ACTIONABLE_MIN_RVOL = 0.75
 LOW_RVOL_HARD_GATE = 0.70
 LOW_RVOL_THRESHOLD = 0.50
+HOD_LOD_REJECT_PCT = 1.50                # Session-high/low pullback threshold for fakeout flag
 
 # Skew-calibrated & volume-gated P/C volume flow rules
 MIN_FLOW_TOTAL_VOL = 100
@@ -175,6 +178,8 @@ NO_EARNINGS_TICKERS = {
 NO_OPTIONS_TICKERS = {"^VIX", "DX-Y.NYB", "BTC-USD", "ETH-USD", "SOL-USD", "HYG", "JNK"}
 
 OUTPUT_CSV = "output/rsi_divergences.csv"
+HISTORY_DIR = "output/history"
+SAVE_HISTORY_SNAPSHOT = True
 SEEN_FILE = "seen_multi_rsi.json"
 IV_LOG_FILE = "iv_log.csv"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
@@ -186,7 +191,9 @@ _calendar_cache: dict[str, dict[str, date | None]] = {}
 _earnings_info_cache: dict[tuple[str, int], dict] = {}
 _sector_trend_cache: dict[str, str] = {}
 _daily_df_cache: dict[str, pd.DataFrame] = {}
+_intraday_df_cache: dict[str, pd.DataFrame] = {}
 _short_interest_cache: dict[str, float | None] = {}
+_bench_ret_20d: dict[str, float | None] = {}
 _spy_ret_20d: float | None = None
 _spy_daily_trend_dir: int = 0
 _spy_intraday_vwap_pct: float | None = None
@@ -327,7 +334,7 @@ def evaluate_spread_liquidity(
     }
 
 
-# 4. DECOUPLE CHART STATUS FROM EARNINGS / QUOTE RISK FLAGS
+# 4. DECOUPLE CHART STATUS FROM EARNINGS / QUOTE / SESSION RISK FLAGS
 def build_split_status(
     bos_confirmed: bool,
     ma_yes: bool,
@@ -336,6 +343,8 @@ def build_split_status(
     earn_buffer_days: float | None,
     quote_bad: bool,
     market_open: bool,
+    hod_reject: bool = False,
+    lod_bounce: bool = False,
 ) -> tuple[str, str]:
     if bos_confirmed and ma_yes:
         chart_status = "TRIGGERED"
@@ -349,6 +358,10 @@ def build_split_status(
         flags.append("OVEREXT")
     if wall_blocked:
         flags.append("WALL_BLOCKED")
+    if hod_reject:
+        flags.append("HOD_REJECT")
+    if lod_bounce:
+        flags.append("LOD_BOUNCE")
     if earn_buffer_days is not None and not np.isnan(earn_buffer_days):
         if earn_buffer_days <= 0:
             flags.append("EARN_IN_DTE")
@@ -585,6 +598,33 @@ def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: floa
         return None
 
 
+def calc_intraday_hod_lod_dist(
+    df_intraday: pd.DataFrame | None,
+    current_price: float,
+) -> tuple[float | None, float | None]:
+    """Distance from current session High/Low of Day in % (from_hod_pct <= 0, from_lod_pct >= 0)."""
+    if df_intraday is None or df_intraday.empty or current_price <= 0:
+        return None, None
+    try:
+        work = df_intraday.copy()
+        idx_et = pd.to_datetime(work.index)
+        if idx_et.tz is None:
+            idx_et = idx_et.tz_localize("UTC").tz_convert("America/New_York")
+        else:
+            idx_et = idx_et.tz_convert("America/New_York")
+        last_date = idx_et[-1].date()
+        today_bars = work[idx_et.date == last_date]
+        if today_bars.empty:
+            return None, None
+        hod = float(today_bars["High"].max())
+        lod = float(today_bars["Low"].min())
+        from_hod = round(((current_price - hod) / hod) * 100.0, 2) if hod > 0 else None
+        from_lod = round(((current_price - lod) / lod) * 100.0, 2) if lod > 0 else None
+        return from_hod, from_lod
+    except Exception:
+        return None, None
+
+
 def calc_candle_close_loc(row: pd.Series, direction: str) -> tuple[float | None, str]:
     hi = _safe_float(row.get("High"), 0.0) or 0.0
     lo = _safe_float(row.get("Low"), 0.0) or 0.0
@@ -735,18 +775,41 @@ def get_daily_context(df_1d: pd.DataFrame | None, current_price: float) -> dict:
     return out
 
 
+def _get_bench_symbol(ticker: str) -> str:
+    if ticker in SEMI_TICKERS and ticker != "SMH":
+        return "SMH"
+    if ticker != "QQQ" and TICKER_SECTOR.get(ticker) in ("XLK", "XLC"):
+        return "QQQ"
+    return "SPY"
+
+
+def _format_rs(stk_ret: float, bench_ret: float, direction: str) -> tuple[float, str]:
+    rs = stk_ret - bench_ret
+    if direction == "bull":
+        tag = "Leader" if rs >= 1.5 else ("Lagging" if rs <= -1.5 else "Inline")
+    else:
+        tag = "Weak" if rs <= -1.5 else ("Strong" if rs >= 1.5 else "Inline")
+    return round(rs, 1), f"{rs:+.1f}% ({tag})"
+
+
 def get_rs_vs_spy(df_1d: pd.DataFrame | None, direction: str) -> tuple[float | None, str]:
     global _spy_ret_20d
     if df_1d is None or df_1d.empty or len(df_1d) < 22 or _spy_ret_20d is None:
         return None, "N/A"
     c = df_1d["Close"]
     stk_ret = ((float(c.iloc[-1]) - float(c.iloc[-21])) / float(c.iloc[-21])) * 100.0
-    rs = stk_ret - _spy_ret_20d
-    if direction == "bull":
-        tag = "Leader" if rs >= 1.5 else ("Lagging" if rs <= -1.5 else "Inline")
-    else:
-        tag = "Weak" if rs <= -1.5 else ("Strong" if rs >= 1.5 else "Inline")
-    return round(rs, 1), f"{rs:+.1f}% ({tag})"
+    return _format_rs(stk_ret, _spy_ret_20d, direction)
+
+
+def get_rs_vs_bench(ticker: str, df_1d: pd.DataFrame | None, direction: str) -> tuple[str, float | None, str]:
+    bench_sym = _get_bench_symbol(ticker)
+    bench_ret = _bench_ret_20d.get(bench_sym)
+    if df_1d is None or df_1d.empty or len(df_1d) < 22 or bench_ret is None:
+        return bench_sym, None, "N/A"
+    c = df_1d["Close"]
+    stk_ret = ((float(c.iloc[-1]) - float(c.iloc[-21])) / float(c.iloc[-21])) * 100.0
+    rs, lbl = _format_rs(stk_ret, bench_ret, direction)
+    return bench_sym, rs, lbl
 
 
 def get_sr_context(
@@ -879,6 +942,23 @@ def compute_trade_levels(
     }
 
 
+def _load_bench_ret_20d(symbol: str) -> float | None:
+    if symbol in _bench_ret_20d:
+        return _bench_ret_20d[symbol]
+    ret_val: float | None = None
+    try:
+        df_b = yf.download(symbol, period="2mo", interval="1d", progress=False, auto_adjust=False)
+        if not df_b.empty:
+            df_b = normalize_df(df_b)
+            close = df_b["Close"].dropna()
+            if len(close) >= 21 and float(close.iloc[-21]) > 0:
+                ret_val = ((float(close.iloc[-1]) - float(close.iloc[-21])) / float(close.iloc[-21])) * 100.0
+    except Exception:
+        ret_val = None
+    _bench_ret_20d[symbol] = ret_val
+    return ret_val
+
+
 def get_market_trend() -> str:
     global _spy_ret_20d, _spy_daily_trend_dir, _spy_intraday_vwap_pct, _spy_day_chg_pct
     try:
@@ -889,8 +969,13 @@ def get_market_trend() -> str:
         close = df_spy["Close"]
         if len(close) >= 21:
             _spy_ret_20d = ((float(close.iloc[-1]) - float(close.iloc[-21])) / float(close.iloc[-21])) * 100.0
+            _bench_ret_20d["SPY"] = _spy_ret_20d
         if len(close) >= 2 and float(close.iloc[-2]) > 0:
             _spy_day_chg_pct = ((float(close.iloc[-1]) - float(close.iloc[-2])) / float(close.iloc[-2])) * 100.0
+
+        # Preload QQQ and SMH 20d returns for Tech/Semi RS comparison
+        _load_bench_ret_20d("QQQ")
+        _load_bench_ret_20d("SMH")
 
         ma5 = float(close.rolling(MA_FAST).mean().iloc[-1])
         ma9 = float(close.rolling(MA_SLOW).mean().iloc[-1])
@@ -2308,6 +2393,16 @@ def _evaluate_bucket(
 
     _, rs_lbl = get_rs_vs_spy(df_1d, s["direction"])
     s["rs_vs_spy"] = rs_lbl
+    bench_sym, _, bench_lbl = get_rs_vs_bench(s["ticker"], df_1d, s["direction"])
+    s["rs_bench_sym"] = bench_sym
+    s["rs_vs_bench"] = bench_lbl
+
+    # Intraday session High/Low rejection distance (10:30 AM fakeout guard)
+    from_hod_pct, from_lod_pct = calc_intraday_hod_lod_dist(
+        _intraday_df_cache.get(s["ticker"]), s["current_price"]
+    )
+    s["from_hod_pct"] = from_hod_pct
+    s["from_lod_pct"] = from_lod_pct
 
     dctx = get_daily_context(df_1d, s["current_price"])
     s["atr_14_pct"] = dctx["atr_14_pct"]
@@ -2431,6 +2526,17 @@ def _evaluate_bucket(
     )
     dealer_wall_blocked = (wall_dist_pct is not None and wall_dist_pct < ACTIONABLE_MIN_WALL_DIST_PCT)
 
+    hod_reject = (
+        s["direction"] == "bull"
+        and from_hod_pct is not None
+        and from_hod_pct <= -HOD_LOD_REJECT_PCT
+    )
+    lod_bounce = (
+        s["direction"] == "bear"
+        and from_lod_pct is not None
+        and from_lod_pct >= HOD_LOD_REJECT_PCT
+    )
+
     chart_status, risk_flags = build_split_status(
         bos_confirmed=bool(s.get("bos_confirmed_flag")),
         ma_yes=("(YES)" in s["ma_confirm"]),
@@ -2439,6 +2545,8 @@ def _evaluate_bucket(
         earn_buffer_days=earn.get("earn_buffer_days"),
         quote_bad=has_severe_quote,
         market_open=market_open,
+        hod_reject=hod_reject,
+        lod_bounce=lod_bounce,
     )
     s["chart_status"] = chart_status
     s["risk_flags"] = risk_flags
@@ -2490,6 +2598,10 @@ def _evaluate_bucket(
         blk.append("WALL_SR")
     if dealer_wall_blocked:
         blk.append("WALL_DEALER")
+    if hod_reject:
+        blk.append("HOD_REJECT")
+    if lod_bounce:
+        blk.append("LOD_BOUNCE")
     if s.get("rvol") is not None and s["rvol"] < LOW_RVOL_HARD_GATE:
         blk.append(f"LOW_RVOL_{s['rvol']:.2f}")
     if s.get("flow_conflict"):
@@ -2520,6 +2632,9 @@ def _evaluate_bucket(
 
 def main() -> None:
     os.makedirs(os.path.dirname(OUTPUT_CSV) or ".", exist_ok=True)
+    if SAVE_HISTORY_SNAPSHOT:
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+
     seen = load_seen()
     seen_dirty = False
     all_signals = []
@@ -2546,6 +2661,7 @@ def main() -> None:
             df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
             if not df_30m.empty:
                 df_30m = normalize_df(df_30m)
+                _intraday_df_cache[ticker] = df_30m
                 all_signals.extend(check_divergences(ticker, "30M", df_30m, df_vwap_src=df_30m))
                 all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_30m, "1h"), df_vwap_src=df_30m))
                 all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_30m, "2h"), df_vwap_src=df_30m))
@@ -2647,7 +2763,8 @@ def main() -> None:
         "ticker", "timeframe", "signal", "div_type", "mtf_confluence",
         "bos_confirm", "dist_to_bos_pct", "bos_confirmed_flag",
         "ma_confirm", "sr_check", "vol_confirm", "low_rvol_mode",
-        "iv_rank", "rs_vs_spy",
+        "from_hod_pct", "from_lod_pct",
+        "iv_rank", "rs_vs_spy", "rs_bench_sym", "rs_vs_bench",
         "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob",
         "rr_ratio", "opt_rr_to_t1", "opt_rr_to_t2",
         "vol_oi_ratio", "flow_conflict", "total_flow_vol", "options_flow", "best_option_play", "edge_check", "earnings_info",
@@ -2681,10 +2798,18 @@ def main() -> None:
 
         df_out = df_out[cols]
         df_out.to_csv(OUTPUT_CSV, index=False)
-        print(f"Found {len(df_out)} unique setup(s) across 15-60 DTE ({new_signals_count} new) — saved to {OUTPUT_CSV}:\n")
+
+        snap_msg = ""
+        if SAVE_HISTORY_SNAPSHOT:
+            stamp_et = now_dt.astimezone(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M")
+            hist_path = os.path.join(HISTORY_DIR, f"rsi_divergences_{stamp_et}.csv")
+            df_out.to_csv(hist_path, index=False)
+            snap_msg = f" (snapshot: {hist_path})"
+
+        print(f"Found {len(df_out)} unique setup(s) across 15-60 DTE ({new_signals_count} new) — saved to {OUTPUT_CSV}{snap_msg}:\n")
         print(
             df_out[
-                ["score", "chart_status", "risk_flags", "dte_bucket", "ticker", "timeframe", "signal", "moneyness_pct", "debit_pct_of_width", "opt_rr_to_t2", "net_spread_slippage_pct", "total_flow_vol", "blockers"]
+                ["score", "chart_status", "risk_flags", "dte_bucket", "ticker", "timeframe", "signal", "from_hod_pct", "from_lod_pct", "rs_bench_sym", "rs_vs_bench", "opt_rr_to_t2", "blockers"]
             ].head(25).to_string(index=False)
         )
     else:
