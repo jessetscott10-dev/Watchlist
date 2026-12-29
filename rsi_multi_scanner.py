@@ -99,28 +99,31 @@ SHORT_MAX_SPREAD_PCT = 6.0
 SHORT_MAX_NET_SLIPPAGE_PCT = 8.0
 SHORT_MIN_OI = 200
 SHORT_MIN_POP_PCT = 40.0
-SHORT_REQUIRE_ACTIONABLE = True     # Only BOS + MA confirmed setups enter 7-14 DTE
+SHORT_REQUIRE_ACTIONABLE = True         # Only BOS + MA confirmed setups enter 7-14 DTE
 
 # Core Swing / Position Liquidity & Slippage Guardrails (15-60 DTE)
 MAX_SPREAD_PCT = 10.0
 MAX_NET_SPREAD_SLIPPAGE_PCT = 10.0
-ACTIONABLE_MAX_SPREAD_PCT = 15.0    # Downgrade ACTIONABLE -> CAUTION_QUOTE if wider than this
-ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT = 10.0  # Tighter spread cap for single-leg OUTRIGHT calls/puts
-ACTIONABLE_MAX_SLIP_PCT = 15.0      # Downgrade ACTIONABLE -> CAUTION_QUOTE if slippage wider than this
-ACTIONABLE_MIN_WALL_DIST_PCT = 2.0  # Downgrade ACTIONABLE -> WATCH_WALL if call/put wall < 2.0% away
-ACTIONABLE_MIN_OPT_RR_T1 = 0.50     # Downgrade ACTIONABLE -> WATCH_RR if option R:R at Target 1 < 0.50
-ACTIONABLE_MIN_RVOL = 0.75          # Downgrade ACTIONABLE -> WAIT_VOL if RVOL < 0.75x
+ACTIONABLE_MAX_SPREAD_PCT = 10.0        # Tightened from 15.0% -> 10.0%
+ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT = 8.0  # Tightened from 10.0% -> 8.0% for single-leg OUTRIGHT
+ACTIONABLE_MAX_SLIP_PCT = 10.0          # Tightened from 15.0% -> 10.0%
+ACTIONABLE_MIN_WALL_DIST_PCT = 2.0      # Wall-block if dealer call/put wall < 2.0% away
+ACTIONABLE_MIN_SR_DIST_PCT = 1.5        # Wall-block if S/R level < 1.5% away
+ACTIONABLE_MIN_OPT_RR_T1 = 0.50         # Downgrade TRIGGERED -> WATCH_RR if option R:R at T1 < 0.50
+ACTIONABLE_MIN_RVOL = 0.75              # Downgrade TRIGGERED -> WAIT_VOL if RVOL < 0.75x
+LOW_RVOL_THRESHOLD = 0.50               # Holiday / thin-tape mode threshold
+PC_CONFLICT_PENALTY = 10                # Score penalty when P/C vol ratio conflicts with signal
 
 # Trend / Volatility / Candle Quality Parameters (7-60 DTE Options)
 ADX_PERIOD = 14
-ADX_CHOP_THRESHOLD = 18.0           # ADX < 18 = choppy range (avoid OUTRIGHT theta bleed)
-ADX_TREND_THRESHOLD = 22.0          # ADX >= 22 + aligned DI = confirmed trend
+ADX_CHOP_THRESHOLD = 18.0               # ADX < 18 = choppy range (avoid OUTRIGHT theta bleed)
+ADX_TREND_THRESHOLD = 22.0              # ADX >= 22 + aligned DI = confirmed trend
 BBW_PERIOD = 20
 BBW_LOOKBACK = 120
-BBW_SQUEEZE_PCT = 20.0              # Bottom 20% BBW = coiled for expansion
-BBW_EXPANDED_PCT = 80.0             # Top 20% BBW = already expanded
-VWAP_EXTENDED_PCT = 2.5             # Intraday distance from session VWAP > 2.5% = extended
-CANDLE_REJECT_LOC = 0.30            # Bull close in bottom 30% (or bear in top 30%) = rejection wick
+BBW_SQUEEZE_PCT = 20.0                  # Bottom 20% BBW = coiled for expansion
+BBW_EXPANDED_PCT = 80.0                 # Top 20% BBW = already expanded
+VWAP_EXTENDED_PCT = 2.5                 # Intraday distance from session VWAP > 2.5% = extended
+CANDLE_REJECT_LOC = 0.30                # Bull close in bottom 30% (or bear in top 30%) = rejection wick
 
 MIN_POP_PCT = 35.0
 MIN_OPEN_INTEREST = 50
@@ -133,7 +136,7 @@ MAX_IV_PCT = 400.0
 HARD_FILTER_SWING_DTE = True
 PREFER_PRE_EARNINGS_EXP = True
 SKIP_EARNINGS_IN_DTE = False
-KEEP_BEST_TF_ONLY = True            # Keeps best TF per (ticker, dte_bucket)
+KEEP_BEST_TF_ONLY = True                # Keeps best TF per (ticker, dte_bucket)
 MIN_EARN_BUFFER_DAYS = 7
 MIN_IV_LOG_DAYS = 20
 HIDE_ILLIQUID_PLAYS = False
@@ -314,7 +317,6 @@ def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: floa
         idx_dates = pd.to_datetime(df_intraday.index).date
         last_date = idx_dates[-1]
         today_bars = df_intraday[idx_dates == last_date]
-        # Require at least 2 bars so 10:00 AM open or thin after-hours doesn't distort VWAP
         if len(today_bars) < 2:
             return None
         vol = today_bars["Volume"].fillna(0.0)
@@ -326,7 +328,6 @@ def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: floa
         if vwap <= 0:
             return None
         dist = ((current_price - vwap) / vwap) * 100.0
-        # Guard against corrupted after-hours prints
         if abs(dist) > 25.0:
             return None
         return round(dist, 2)
@@ -721,17 +722,23 @@ def ma_confirmation_label(price: float, ma5: float, ma9: float, direction: str) 
     return f"NO (below {MA_FAST} & {MA_SLOW})"
 
 
-def bos_confirmation_info(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> tuple[str, float | None]:
-    if p2 - p1 < 2:
-        return "N/A", None
+def bos_confirmation_info(df: pd.DataFrame, p1: int, p2: int, current_price: float, direction: str) -> tuple[str, float | None, float | None]:
+    """Returns (label, bos_level, dist_to_bos_pct).
+    dist_to_bos_pct > 0 means price still needs to move that % to trigger BOS.
+    dist_to_bos_pct <= 0 means price has already broken through BOS.
+    """
+    if p2 - p1 < 2 or current_price <= 0:
+        return "N/A", None, None
     between = df.iloc[p1 + 1 : p2]
     if direction == "bear":
         mid_low = float(between["Low"].min())
+        dist_pct = ((current_price - mid_low) / current_price) * 100.0
         lbl = f"CONFIRMED (< ${mid_low:.2f})" if current_price < mid_low else f"PENDING (Watch < ${mid_low:.2f})"
-        return lbl, round(mid_low, 2)
+        return lbl, round(mid_low, 2), round(dist_pct, 2)
     mid_high = float(between["High"].max())
+    dist_pct = ((mid_high - current_price) / current_price) * 100.0
     lbl = f"CONFIRMED (> ${mid_high:.2f})" if current_price > mid_high else f"PENDING (Watch > ${mid_high:.2f})"
-    return lbl, round(mid_high, 2)
+    return lbl, round(mid_high, 2), round(dist_pct, 2)
 
 
 def vol_confirmation_info(df: pd.DataFrame, p1: int, p2: int, last_idx: int) -> tuple[str, float | None, float | None]:
@@ -1339,15 +1346,16 @@ def suggest_option_play(
                     return cand
         return start_idx
 
+    # Strict 4-tier initial status assignment
     if earn_tight:
         status_label = "CAUTION_EARNINGS"
         prefix = "CAUTION (Earn): "
     elif bos_ok and ma_ok:
-        status_label = "ACTIONABLE"
-        prefix = ""
-    elif bos_ok or ma_ok:
-        status_label = "READY"
-        prefix = "READY: "
+        status_label = "TRIGGERED"
+        prefix = "TRIGGERED: "
+    elif ma_ok or bos_ok:
+        status_label = "READY_PENDING_BOS"
+        prefix = "WATCH_BOS: "
     else:
         status_label = "EARLY"
         prefix = "EARLY: "
@@ -1570,8 +1578,11 @@ def compute_score(s: dict) -> int:
     if s.get("div_type") == "REGULAR":
         score += 2
 
+    # P/C Vol Ratio alignment + explicit conflict penalty
     if "ALIGNED" in s["options_flow"]:
         score += 10
+    elif "AGAINST" in s["options_flow"]:
+        score -= PC_CONFLICT_PENALTY
     elif "MIXED" in s["options_flow"]:
         score += 4
 
@@ -1613,6 +1624,11 @@ def compute_score(s: dict) -> int:
     elif sprd is not None and sprd <= 20.0:
         score += 4
 
+    # Slippage penalty when net spread slippage exceeds 10%
+    slip = s.get("net_spread_slippage_pct")
+    if slip is not None and slip > ACTIONABLE_MAX_SLIP_PCT:
+        score -= 10
+
     earn_buf = s.get("earn_buffer_days")
     if earn_buf is None or earn_buf >= MIN_EARN_BUFFER_DAYS:
         score += 7
@@ -1634,7 +1650,9 @@ def compute_score(s: dict) -> int:
     # Reward/penalize breakeven-adjusted option R:R at Target 1
     opt_rr_t1 = s.get("opt_rr_to_t1")
     if opt_rr_t1 is not None:
-        if opt_rr_t1 < ACTIONABLE_MIN_OPT_RR_T1:
+        if opt_rr_t1 <= 0:
+            score -= 20
+        elif opt_rr_t1 < ACTIONABLE_MIN_OPT_RR_T1:
             score -= 12
         elif opt_rr_t1 >= 0.5:
             score += 5
@@ -1650,10 +1668,13 @@ def compute_score(s: dict) -> int:
         if wall_dist_pct < ACTIONABLE_MIN_WALL_DIST_PCT:
             score -= 15
 
-    # Penalize thin participation (low RVOL)
+    # Low RVOL / Holiday mode scoring
     rvol = s.get("rvol")
-    if rvol is not None and rvol < ACTIONABLE_MIN_RVOL:
-        score -= 10
+    if rvol is not None:
+        if rvol < LOW_RVOL_THRESHOLD and s.get("dte_bucket") == "SWING_15_45":
+            score -= 16  # Prefer POS_45_60 in thin holiday/low-RVOL tape
+        elif rvol < ACTIONABLE_MIN_RVOL:
+            score -= 10
 
     # ADX/DMI trend vs chop scoring (penalizes strong opposing trend)
     adx = s.get("adx_14")
@@ -1666,28 +1687,24 @@ def compute_score(s: dict) -> int:
             if (is_bull and pdi > mdi) or ((not is_bull) and mdi > pdi):
                 score += 5
             elif (is_bull and mdi > pdi) or ((not is_bull) and pdi > mdi):
-                score -= 6  # Opposing strong trend
+                score -= 6
 
-    # BBW Squeeze bonus (coiled for expansion)
     if s.get("bbw_state") == "SQUEEZE":
         score += 4
 
-    # Candle rejection wick penalty
     if s.get("candle_tag") == "REJECT_WICK":
         score -= 8
     elif s.get("candle_tag") == "STRONG_CLOSE":
         score += 3
 
-    # Intraday VWAP extension penalty (only when market is open)
     vwap_d = s.get("vwap_dist_pct")
     if vwap_d is not None and s.get("market_open", False):
         if (is_bull and vwap_d > VWAP_EXTENDED_PCT) or ((not is_bull) and vwap_d < -VWAP_EXTENDED_PCT):
             score -= 5
 
-    if s.get("sr_check", "").startswith("WALL!"):
-        score -= 5
+    if s.get("sr_check", "").startswith("WALL!") or (s.get("dist_to_sr_pct") is not None and s["dist_to_sr_pct"] < ACTIONABLE_MIN_SR_DIST_PCT):
+        score -= 8
 
-    # Theta-decay efficiency penalty for 7-14 DTE contracts
     th_pct = s.get("theta_pct_daily")
     if is_short_dte and th_pct is not None:
         if th_pct > 5.0:
@@ -1753,7 +1770,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src
                     div_type = "REGULAR" if is_reg else "HIDDEN_CONT"
 
                 if ok:
-                    bos_lbl, bos_lvl = bos_confirmation_info(df, p1, p2, current_price, direction)
+                    bos_lbl, bos_lvl, dist_to_bos_pct = bos_confirmation_info(df, p1, p2, current_price, direction)
                     vol_lbl, rvol, p2_vol_ratio = vol_confirmation_info(df, p1, p2, last_idx)
                     close_loc_pct, candle_tag = calc_candle_close_loc(df.loc[last_idx], direction)
                     pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
@@ -1765,8 +1782,11 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src
                         "direction": direction,
                         "bos_confirm": bos_lbl,
                         "bos_level": bos_lvl,
+                        "dist_to_bos_pct": dist_to_bos_pct,
+                        "bos_confirmed_flag": bos_lbl.startswith("CONFIRMED"),
                         "vol_confirm": vol_lbl,
                         "rvol": rvol,
+                        "low_rvol_mode": bool(rvol is not None and rvol < LOW_RVOL_THRESHOLD),
                         "p2_vol_ratio": p2_vol_ratio,
                         "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, direction),
                         "pct_from_p2": f"{pct_from_p2:+.2f}%",
@@ -1882,7 +1902,8 @@ def main() -> None:
     funnel["raw_signals"] = len(all_signals)
     funnel["unique_raw_tickers"] = len({s["ticker"] for s in all_signals})
 
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now_dt = datetime.now(timezone.utc)
+    now_utc = now_dt.strftime("%Y-%m-%d %H:%M UTC")
     filtered_signals = []
     for s_base in all_signals:
         df_1d = _daily_df_cache.get(s_base["ticker"])
@@ -2017,7 +2038,7 @@ def main() -> None:
             s["vega"] = opt_res["vega"]
             s["edge_check"] = opt_res["edge_check"]
 
-            # Downgrade broken quotes, zero-OI, or overly wide/slippy rows out of ACTIONABLE
+            # Strict liquidity / slippage gate (spread <= 10% spreads, <= 8% outrights, slippage <= 10%)
             severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
             max_sprd_allowed = (
                 ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT
@@ -2030,7 +2051,7 @@ def main() -> None:
                 or (s.get("net_spread_slippage_pct") is not None and s["net_spread_slippage_pct"] > ACTIONABLE_MAX_SLIP_PCT)
                 or any(m in s["best_option_play"] for m in severe_quote_markers)
             )
-            if has_severe_quote and s["action_status"] == "ACTIONABLE":
+            if has_severe_quote and s["action_status"] in ("TRIGGERED", "READY_PENDING_BOS"):
                 s["action_status"] = "CAUTION_QUOTE"
 
             bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!", "High Slip ")
@@ -2073,16 +2094,26 @@ def main() -> None:
                         net_pl = intrinsic_at_t - s["opt_mid"]
                         s[rr_key] = round(net_pl / s["opt_mid"], 2)
 
-            # Hard-gate ACTIONABLE on Wall Clearance, Option R:R to T1, RVOL, ADX chop, and rejection wick
-            if s["action_status"] == "ACTIONABLE":
-                wall_dist_pct = None
-                if s["signal"].startswith("BULLISH") and s.get("call_wall") and s["current_price"] > 0:
-                    wall_dist_pct = ((s["call_wall"] - s["current_price"]) / s["current_price"]) * 100.0
-                elif s["signal"].startswith("BEARISH") and s.get("put_wall") and s["current_price"] > 0:
-                    wall_dist_pct = ((s["current_price"] - s["put_wall"]) / s["current_price"]) * 100.0
+            # Strict WALL_BLOCKED check for both TRIGGERED and READY_PENDING_BOS
+            wall_dist_pct = None
+            if s["signal"].startswith("BULLISH") and s.get("call_wall") and s["current_price"] > 0:
+                wall_dist_pct = ((s["call_wall"] - s["current_price"]) / s["current_price"]) * 100.0
+            elif s["signal"].startswith("BEARISH") and s.get("put_wall") and s["current_price"] > 0:
+                wall_dist_pct = ((s["current_price"] - s["put_wall"]) / s["current_price"]) * 100.0
 
-                if wall_dist_pct is not None and wall_dist_pct < ACTIONABLE_MIN_WALL_DIST_PCT:
-                    s["action_status"] = "WATCH_WALL"
+            sr_blocked = (
+                s.get("sr_check", "").startswith("WALL!")
+                or (s.get("dist_to_sr_pct") is not None and s["dist_to_sr_pct"] < ACTIONABLE_MIN_SR_DIST_PCT)
+            )
+            dealer_wall_blocked = (wall_dist_pct is not None and wall_dist_pct < ACTIONABLE_MIN_WALL_DIST_PCT)
+
+            if s["action_status"] == "READY_PENDING_BOS" and (sr_blocked or dealer_wall_blocked):
+                s["action_status"] = "WALL_BLOCKED"
+
+            # Hard-gate TRIGGERED on S/R & dealer walls, Option R:R to T1, RVOL, ADX chop, and rejection wick
+            if s["action_status"] == "TRIGGERED":
+                if sr_blocked or dealer_wall_blocked:
+                    s["action_status"] = "WALL_BLOCKED"
                 elif s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < ACTIONABLE_MIN_OPT_RR_T1:
                     s["action_status"] = "WATCH_RR"
                 elif s.get("rvol") is not None and s["rvol"] < ACTIONABLE_MIN_RVOL:
@@ -2111,11 +2142,13 @@ def main() -> None:
                 s["score"] = min(s["score"], 45)
             s["scanned_at"] = now_utc
 
+            # 48-hour post-signal tracking hygiene
             sig_id = f"{s['ticker']}_{bucket_name}_{s['timeframe']}_{s['signal']}_{s['div_type']}_{s['pivot_1_time']}_{s['pivot_2_time']}"
             if sig_id not in seen:
                 s["is_new"] = True
                 s["first_seen_price"] = s["current_price"]
                 s["pct_since_signal"] = 0.0
+                s["hours_since_seen"] = 0.0
                 seen[sig_id] = {"first_seen_at": now_utc, "first_seen_price": s["current_price"]}
                 seen_dirty = True
                 new_signals_count += 1
@@ -2123,12 +2156,21 @@ def main() -> None:
                 s["is_new"] = False
                 meta = seen.get(sig_id, {})
                 fsp = _safe_float(meta.get("first_seen_price"), None)
+                fsa = meta.get("first_seen_at")
                 if fsp is None:
                     fsp = s["current_price"]
-                    seen[sig_id] = {"first_seen_at": meta.get("first_seen_at") or now_utc, "first_seen_price": fsp}
+                    seen[sig_id] = {"first_seen_at": fsa or now_utc, "first_seen_price": fsp}
                     seen_dirty = True
                 s["first_seen_price"] = round(fsp, 2)
                 s["pct_since_signal"] = round(((s["current_price"] - fsp) / fsp) * 100.0, 2) if fsp > 0 else 0.0
+                hours_elapsed = None
+                if isinstance(fsa, str):
+                    try:
+                        fsa_dt = datetime.strptime(fsa, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+                        hours_elapsed = round(max(0.0, (now_dt - fsa_dt).total_seconds() / 3600.0), 1)
+                    except Exception:
+                        hours_elapsed = None
+                s["hours_since_seen"] = hours_elapsed
 
             filtered_signals.append(s)
             funnel["kept"] += 1
@@ -2139,7 +2181,8 @@ def main() -> None:
     cols = [
         "score", "action_status", "dte_bucket", "is_best_tf_for_ticker",
         "ticker", "timeframe", "signal", "div_type", "mtf_confluence",
-        "bos_confirm", "ma_confirm", "sr_check", "vol_confirm",
+        "bos_confirm", "dist_to_bos_pct", "bos_confirmed_flag",
+        "ma_confirm", "sr_check", "vol_confirm", "low_rvol_mode",
         "iv_rank", "rs_vs_spy",
         "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob",
         "rr_ratio", "opt_rr_to_t1", "opt_rr_to_t2",
@@ -2147,7 +2190,7 @@ def main() -> None:
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         "iv_pct", "iv_skew", "be_pct", "pop_approx", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
-        "quote_status", "scanned_at", "is_new",
+        "quote_status", "scanned_at", "is_new", "hours_since_seen",
         "hv_30", "iv_hv_ratio", "hv_rank_1y", "iv_pct_rank_hist",
         "exp_move_dte_pct", "exp_move_src", "be_vs_exp_dte",
         "opt_structure", "opt_exp", "opt_dte", "opt_type", "opt_long_strike", "opt_short_strike",
@@ -2177,7 +2220,7 @@ def main() -> None:
         print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({new_signals_count} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "adx_14", "bbw_state", "candle_tag", "is_new"]
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "dist_to_bos_pct", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "low_rvol_mode", "hours_since_seen", "is_new"]
             ].head(30).to_string(index=False)
         )
     else:
