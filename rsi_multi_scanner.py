@@ -110,6 +110,18 @@ ACTIONABLE_MAX_SLIP_PCT = 15.0      # Downgrade ACTIONABLE -> CAUTION_QUOTE if s
 ACTIONABLE_MIN_WALL_DIST_PCT = 2.0  # Downgrade ACTIONABLE -> WATCH_WALL if call/put wall < 2.0% away
 ACTIONABLE_MIN_OPT_RR_T1 = 0.50     # Downgrade ACTIONABLE -> WATCH_RR if option R:R at Target 1 < 0.50
 ACTIONABLE_MIN_RVOL = 0.75          # Downgrade ACTIONABLE -> WAIT_VOL if RVOL < 0.75x
+
+# Trend / Volatility / Candle Quality Parameters (7-60 DTE Options)
+ADX_PERIOD = 14
+ADX_CHOP_THRESHOLD = 18.0           # ADX < 18 = choppy range (avoid OUTRIGHT theta bleed)
+ADX_TREND_THRESHOLD = 22.0          # ADX >= 22 + aligned DI = confirmed trend
+BBW_PERIOD = 20
+BBW_LOOKBACK = 120
+BBW_SQUEEZE_PCT = 20.0              # Bottom 20% BBW = coiled for expansion
+BBW_EXPANDED_PCT = 80.0             # Top 20% BBW = already expanded
+VWAP_EXTENDED_PCT = 2.5             # Intraday distance from session VWAP > 2.5% = extended
+CANDLE_REJECT_LOC = 0.30            # Bull close in bottom 30% (or bear in top 30%) = rejection wick
+
 MIN_POP_PCT = 35.0
 MIN_OPEN_INTEREST = 50
 MIN_OPTION_MID = 0.05
@@ -240,6 +252,98 @@ def calc_atr(df: pd.DataFrame | None, period: int = 14) -> float:
     return float(val) if pd.notna(val) else 0.0
 
 
+def calc_adx_dmi(df: pd.DataFrame | None, period: int = ADX_PERIOD) -> dict:
+    empty = {"adx": None, "plus_di": None, "minus_di": None}
+    if df is None or len(df) < period * 2 + 5:
+        return empty
+    h = df["High"]
+    l = df["Low"]
+    prev_h = h.shift(1)
+    prev_l = l.shift(1)
+    prev_c = df["Close"].shift(1)
+
+    up_move = h - prev_h
+    down_move = prev_l - l
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+
+    tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    atr_s = tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    plus_di_s = 100.0 * (plus_dm.ewm(alpha=1 / period, min_periods=period, adjust=False).mean() / atr_s.replace(0, pd.NA))
+    minus_di_s = 100.0 * (minus_dm.ewm(alpha=1 / period, min_periods=period, adjust=False).mean() / atr_s.replace(0, pd.NA))
+
+    di_sum = (plus_di_s + minus_di_s).replace(0, pd.NA)
+    dx = 100.0 * ((plus_di_s - minus_di_s).abs() / di_sum)
+    adx_s = dx.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+
+    adx_val = _safe_float(adx_s.iloc[-1], None)
+    pdi_val = _safe_float(plus_di_s.iloc[-1], None)
+    mdi_val = _safe_float(minus_di_s.iloc[-1], None)
+    return {
+        "adx": round(adx_val, 1) if adx_val is not None else None,
+        "plus_di": round(pdi_val, 1) if pdi_val is not None else None,
+        "minus_di": round(mdi_val, 1) if mdi_val is not None else None,
+    }
+
+
+def calc_bbw_squeeze(df: pd.DataFrame | None, period: int = BBW_PERIOD, lookback: int = BBW_LOOKBACK) -> tuple[float | None, str]:
+    if df is None or len(df) < period + 20:
+        return None, "N/A"
+    c = df["Close"]
+    ma = c.rolling(period).mean()
+    std = c.rolling(period).std()
+    bbw = ((4.0 * std) / ma.replace(0, pd.NA) * 100.0).dropna()
+    if len(bbw) < 20:
+        return None, "N/A"
+    recent = bbw.tail(lookback)
+    curr = float(recent.iloc[-1])
+    pct_rank = float((recent <= curr).mean() * 100.0)
+    if pct_rank <= BBW_SQUEEZE_PCT:
+        tag = "SQUEEZE"
+    elif pct_rank >= BBW_EXPANDED_PCT:
+        tag = "EXPANDED"
+    else:
+        tag = "NORMAL"
+    return round(pct_rank, 1), tag
+
+
+def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: float) -> float | None:
+    if df_intraday is None or df_intraday.empty or "Volume" not in df_intraday.columns or current_price <= 0:
+        return None
+    try:
+        idx_dates = pd.to_datetime(df_intraday.index).date
+        last_date = idx_dates[-1]
+        today_bars = df_intraday[idx_dates == last_date]
+        if today_bars.empty:
+            return None
+        vol = today_bars["Volume"].fillna(0.0)
+        tot_vol = float(vol.sum())
+        if tot_vol <= 0:
+            return None
+        tp = (today_bars["High"] + today_bars["Low"] + today_bars["Close"]) / 3.0
+        vwap = float((tp * vol).sum() / tot_vol)
+        if vwap <= 0:
+            return None
+        return round(((current_price - vwap) / vwap) * 100.0, 2)
+    except Exception:
+        return None
+
+
+def calc_candle_close_loc(row: pd.Series, direction: str) -> tuple[float | None, str]:
+    hi = _safe_float(row.get("High"), 0.0) or 0.0
+    lo = _safe_float(row.get("Low"), 0.0) or 0.0
+    cl = _safe_float(row.get("Close"), 0.0) or 0.0
+    rng = hi - lo
+    if rng <= 0:
+        return None, "N/A"
+    loc = (cl - lo) / rng
+    if direction == "bull":
+        tag = "REJECT_WICK" if loc < CANDLE_REJECT_LOC else ("STRONG_CLOSE" if loc >= 0.65 else "NEUTRAL")
+    else:
+        tag = "REJECT_WICK" if loc > (1.0 - CANDLE_REJECT_LOC) else ("STRONG_CLOSE" if loc <= 0.35 else "NEUTRAL")
+    return round(loc * 100.0, 1), tag
+
+
 def find_pivots(values: pd.Series, left: int, right: int, mode: str) -> list[int]:
     arr = values.to_numpy()
     pivots = []
@@ -352,7 +456,7 @@ def get_vol_metrics(df_1d: pd.DataFrame | None, current_iv_pct: float | None) ->
 
 
 def get_daily_context(df_1d: pd.DataFrame | None, current_price: float) -> dict:
-    out = {"atr_14_pct": None, "ma50_pct": None, "ma200_pct": None}
+    out = {"atr_14_pct": None, "ma50_pct": None, "ma200_pct": None, "open_gap_pct": None}
     if df_1d is None or df_1d.empty or current_price <= 0:
         return out
     atr = calc_atr(df_1d, 14)
@@ -367,6 +471,11 @@ def get_daily_context(df_1d: pd.DataFrame | None, current_price: float) -> dict:
         ma200 = float(c.rolling(200).mean().iloc[-1])
         if ma200 > 0:
             out["ma200_pct"] = round(((current_price - ma200) / ma200) * 100.0, 2)
+    if len(df_1d) >= 2 and "Open" in df_1d.columns:
+        prev_c = _safe_float(df_1d["Close"].iloc[-2], None)
+        today_o = _safe_float(df_1d["Open"].iloc[-1], None)
+        if prev_c and prev_c > 0 and today_o is not None:
+            out["open_gap_pct"] = round(((today_o - prev_c) / prev_c) * 100.0, 2)
     return out
 
 
@@ -1520,9 +1629,7 @@ def compute_score(s: dict) -> int:
     # Reward/penalize breakeven-adjusted option R:R at Target 1
     opt_rr_t1 = s.get("opt_rr_to_t1")
     if opt_rr_t1 is not None:
-        if opt_rr_t1 < 0:
-            score -= 12
-        elif opt_rr_t1 < ACTIONABLE_MIN_OPT_RR_T1:
+        if opt_rr_t1 < ACTIONABLE_MIN_OPT_RR_T1:
             score -= 12
         elif opt_rr_t1 >= 0.5:
             score += 5
@@ -1542,6 +1649,33 @@ def compute_score(s: dict) -> int:
     rvol = s.get("rvol")
     if rvol is not None and rvol < ACTIONABLE_MIN_RVOL:
         score -= 10
+
+    # ADX/DMI trend vs chop scoring
+    adx = s.get("adx_14")
+    pdi = s.get("plus_di")
+    mdi = s.get("minus_di")
+    if adx is not None:
+        if adx < ADX_CHOP_THRESHOLD:
+            score -= 8
+        elif adx >= ADX_TREND_THRESHOLD and pdi is not None and mdi is not None:
+            if (is_bull and pdi > mdi) or ((not is_bull) and mdi > pdi):
+                score += 5
+
+    # BBW Squeeze bonus (coiled for expansion)
+    if s.get("bbw_state") == "SQUEEZE":
+        score += 4
+
+    # Candle rejection wick penalty
+    if s.get("candle_tag") == "REJECT_WICK":
+        score -= 8
+    elif s.get("candle_tag") == "STRONG_CLOSE":
+        score += 3
+
+    # Intraday VWAP extension penalty
+    vwap_d = s.get("vwap_dist_pct")
+    if vwap_d is not None:
+        if (is_bull and vwap_d > VWAP_EXTENDED_PCT) or ((not is_bull) and vwap_d < -VWAP_EXTENDED_PCT):
+            score -= 5
 
     if s.get("sr_check", "").startswith("WALL!"):
         score -= 5
@@ -1579,6 +1713,10 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
     current_ma5 = float(df.loc[last_idx, "MA5"])
     current_ma9 = float(df.loc[last_idx, "MA9"])
 
+    adx_info = calc_adx_dmi(df, ADX_PERIOD)
+    bbw_pct, bbw_state = calc_bbw_squeeze(df, BBW_PERIOD, BBW_LOOKBACK)
+    vwap_dist_pct = calc_session_vwap_dist(df, current_price) if timeframe in ("30M", "1H", "2H", "4H") else None
+
     max_days = (MAX_WEEKS_AFTER_P2 * 7.0) if timeframe == "1W" else MAX_DAYS_AFTER_P2
     signals = []
 
@@ -1609,6 +1747,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                 if ok:
                     bos_lbl, bos_lvl = bos_confirmation_info(df, p1, p2, current_price, direction)
                     vol_lbl, rvol, p2_vol_ratio = vol_confirmation_info(df, p1, p2, last_idx)
+                    close_loc_pct, candle_tag = calc_candle_close_loc(df.loc[last_idx], direction)
                     pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                     signals.append({
                         "ticker": ticker,
@@ -1632,6 +1771,14 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
                         "current_price": round(current_price, 2),
                         "current_rsi": round(current_rsi, 2),
                         "age_label": format_age_label(days_ago, timeframe),
+                        "adx_14": adx_info["adx"],
+                        "plus_di": adx_info["plus_di"],
+                        "minus_di": adx_info["minus_di"],
+                        "bbw_pct": bbw_pct,
+                        "bbw_state": bbw_state,
+                        "vwap_dist_pct": vwap_dist_pct,
+                        "close_loc_pct": close_loc_pct,
+                        "candle_tag": candle_tag,
                     })
                     matched = True
                     break
@@ -1820,6 +1967,7 @@ def main() -> None:
             s["atr_14_pct"] = dctx["atr_14_pct"]
             s["ma50_pct"] = dctx["ma50_pct"]
             s["ma200_pct"] = dctx["ma200_pct"]
+            s["open_gap_pct"] = dctx["open_gap_pct"]
 
             s["best_option_play"] = opt_res["play_text"]
             s["action_status"] = opt_res["action_status"]
@@ -1917,7 +2065,7 @@ def main() -> None:
                         net_pl = intrinsic_at_t - s["opt_mid"]
                         s[rr_key] = round(net_pl / s["opt_mid"], 2)
 
-            # Hard-gate ACTIONABLE on Wall Clearance, Option R:R to Target 1, and RVOL
+            # Hard-gate ACTIONABLE on Wall Clearance, Option R:R to T1, RVOL, ADX chop, and rejection wick
             if s["action_status"] == "ACTIONABLE":
                 wall_dist_pct = None
                 if s["signal"].startswith("BULLISH") and s.get("call_wall") and s["current_price"] > 0:
@@ -1931,6 +2079,10 @@ def main() -> None:
                     s["action_status"] = "WATCH_RR"
                 elif s.get("rvol") is not None and s["rvol"] < ACTIONABLE_MIN_RVOL:
                     s["action_status"] = "WAIT_VOL"
+                elif s.get("opt_structure") == "OUTRIGHT" and s.get("adx_14") is not None and s["adx_14"] < ADX_CHOP_THRESHOLD:
+                    s["action_status"] = "WAIT_CHOP"
+                elif s.get("candle_tag") == "REJECT_WICK":
+                    s["action_status"] = "WAIT_CANDLE"
 
             s["earnings_info"] = earn["summary"]
             s["earn_in_dte"] = earn["earn_in_dte"]
@@ -2000,6 +2152,9 @@ def main() -> None:
         "days_to_earnings", "earn_buffer_days", "earnings_implied_move_pct", "days_to_ex_div", "market_open",
         "vix_level", "vix_5d_chg_pct", "ma50_pct", "ma200_pct", "short_pct_float",
         "pc_vol_ratio", "call_wall", "put_wall",
+        # New technical context columns
+        "adx_14", "plus_di", "minus_di", "bbw_pct", "bbw_state",
+        "vwap_dist_pct", "close_loc_pct", "candle_tag", "open_gap_pct",
     ]
     if filtered_signals:
         df_out = pd.DataFrame(filtered_signals).sort_values(
@@ -2014,7 +2169,7 @@ def main() -> None:
         print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({new_signals_count} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "is_new"]
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "adx_14", "bbw_state", "candle_tag", "is_new"]
             ].head(30).to_string(index=False)
         )
     else:
