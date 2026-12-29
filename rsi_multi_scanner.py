@@ -5,6 +5,7 @@ import time
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -191,7 +192,256 @@ _sector_trend_cache: dict[str, str] = {}
 _daily_df_cache: dict[str, pd.DataFrame] = {}
 _short_interest_cache: dict[str, float | None] = {}
 _spy_ret_20d: float | None = None
+_spy_daily_trend_dir: int = 0
+_spy_intraday_vwap_pct: float | None = None
+_spy_day_chg_pct: float | None = None
 _iv_log_df: pd.DataFrame | None = None
+
+
+# 1. EXPIRY SELECTION: Prefer 3rd-Friday monthly OPEX inside the DTE window
+def is_third_friday(exp_str: str) -> bool:
+    d = date.fromisoformat(exp_str)
+    return d.weekday() == 4 and 15 <= d.day <= 21
+
+
+def select_best_expiry(
+    expiries: list[str] | tuple[str, ...],
+    today: date,
+    min_dte: int,
+    max_dte: int,
+    target_dte: int,
+    prefer_monthly_bonus_days: int = 12,
+    days_to_earnings: float | None = None,
+    min_pre_earn_buf: int = 7,
+) -> tuple[str | None, int | None]:
+    """
+    Fixes SWING_15_45 picking illiquid non-OPEX weeklies (e.g. Jan 29)
+    over monthly OPEX (e.g. Jan 15 / Feb 19). Effective distance subtracts
+    a bonus for 3rd-Friday OPEX expirations.
+    """
+    candidates = []
+    for exp in expiries:
+        dte = (date.fromisoformat(exp) - today).days
+        if not (min_dte <= dte <= max_dte):
+            continue
+        is_monthly = is_third_friday(exp)
+        eff_dist = abs(dte - target_dte) - (prefer_monthly_bonus_days if is_monthly else 0)
+        pre_earn = (
+            days_to_earnings is not None
+            and not np.isnan(days_to_earnings)
+            and (days_to_earnings - dte) >= min_pre_earn_buf
+        )
+        # Prefer pre-earnings expiration when possible, then lowest effective distance
+        candidates.append((0 if pre_earn else 1, eff_dist, not is_monthly, exp, dte))
+    if not candidates:
+        return None, None
+    candidates.sort()
+    _, _, _, best_exp, best_dte = candidates[0]
+    return best_exp, best_dte
+
+
+# 2. NORMALIZED RVOL: Fixes 1W Tuesday (0.19-0.41), partial 4H, and 30M closing surge (2.78-8.48)
+def calc_normalized_rvol(df: pd.DataFrame, timeframe: str, lookback_bars: int = 20) -> float:
+    """
+    df: OHLCV DataFrame with DatetimeIndex in US/Eastern (or UTC converted to ET) and 'Volume'.
+    - 1W: Scales partial in-progress weekly bar volume by trading-day fraction (Mon=1..Fri=5).
+    - 30M/1H/2H/4H: Compares current bar ONLY against prior bars from the SAME time-of-day slot.
+    - 1D: Standard ratio against completed prior daily bars.
+    """
+    if df is None or len(df) < 10 or "Volume" not in df.columns:
+        return np.nan
+    work = df
+    if work.index.tz is not None:
+        work = work.tz_convert("America/New_York")
+    else:
+        work = work.copy()
+        work.index = pd.to_datetime(work.index).tz_localize("UTC").tz_convert("America/New_York")
+
+    vol = work["Volume"].astype(float)
+    last_ts = work.index[-1]
+    last_vol = float(vol.iloc[-1])
+
+    if timeframe == "1W":
+        # Mon=0 .. Fri=4 -> elapsed session days (1..5); weekend maps to 5
+        weekday = last_ts.weekday()
+        elapsed_frac = min(max(weekday + 1, 1), 5) / 5.0
+        hist = vol.iloc[-(lookback_bars + 1):-1]
+        base = float(hist[hist > 0].mean())
+        if base <= 0 or np.isnan(base):
+            return np.nan
+        return round((last_vol / elapsed_frac) / base, 2)
+
+    if timeframe in ("30M", "1H", "2H", "4H"):
+        slot = (last_ts.hour, last_ts.minute)
+        same_slot = vol.iloc[:-1][
+            (work.index[:-1].hour == slot[0]) & (work.index[:-1].minute == slot[1])
+        ]
+        same_slot = same_slot[same_slot > 0].tail(lookback_bars)
+        if len(same_slot) >= 5:
+            return round(last_vol / float(same_slot.mean()), 2)
+
+    hist = vol.iloc[-(lookback_bars + 1):-1]
+    base = float(hist[hist > 0].mean())
+    return round(last_vol / base, 2) if base > 0 else np.nan
+
+
+# 3. DEBIT SPREAD LIQUIDITY: Separate true combo slippage from far-OTM short-leg % noise
+def evaluate_spread_liquidity(
+    long_bid: float,
+    long_ask: float,
+    long_oi: float,
+    short_bid: float,
+    short_ask: float,
+    short_oi: float,
+    min_short_mid: float = 0.50,
+    min_short_to_long_ratio: float = 0.15,
+    max_combo_slip_pct: float = 12.0,
+    max_leg_dollar_width: float = 0.50,
+) -> dict:
+    """
+    Returns whether a debit spread's short leg is worth keeping or should revert to OUTRIGHT,
+    and judges liquidity using combo slippage + dollar width rather than raw short-leg %.
+    """
+    long_mid = (long_bid + long_ask) / 2.0
+    short_mid = (short_bid + short_ask) / 2.0
+    net_mid = max(long_mid - short_mid, 0.0)
+    long_w = long_ask - long_bid
+    short_w = short_ask - short_bid
+    long_sprd_pct = (long_w / long_mid * 100.0) if long_mid > 0 else np.nan
+    short_sprd_pct = (short_w / short_mid * 100.0) if short_mid > 0 else np.nan
+    combo_slip_pct = ((long_w + short_w) / (2.0 * net_mid) * 100.0) if net_mid > 0 else np.nan
+
+    short_not_meaningful = (short_mid < min_short_mid) or (
+        long_mid > 0 and (short_mid / long_mid) < min_short_to_long_ratio
+    )
+    # Only flag short leg as wide if BOTH percentage is wide AND dollar width exceeds threshold
+    short_truly_illiquid = (
+        short_w > max_leg_dollar_width and short_sprd_pct > 25.0
+    ) or short_oi < 25
+
+    recommend_outright = bool(short_not_meaningful or short_truly_illiquid)
+    quote_ok = bool(
+        long_oi >= 50
+        and not np.isnan(combo_slip_pct)
+        and combo_slip_pct <= max_combo_slip_pct
+        and not np.isnan(long_sprd_pct)
+        and long_sprd_pct <= 15.0
+    )
+    return {
+        "long_mid": round(long_mid, 2),
+        "short_mid": round(short_mid, 2),
+        "net_mid": round(net_mid, 2),
+        "long_sprd_pct": round(long_sprd_pct, 1) if not np.isnan(long_sprd_pct) else np.nan,
+        "short_sprd_pct": round(short_sprd_pct, 1) if not np.isnan(short_sprd_pct) else np.nan,
+        "combo_slip_pct": round(combo_slip_pct, 1) if not np.isnan(combo_slip_pct) else np.nan,
+        "recommend_outright": recommend_outright,
+        "quote_ok": quote_ok,
+    }
+
+
+# 4. DECOUPLE CHART STATUS FROM EARNINGS / QUOTE RISK FLAGS
+def build_split_status(
+    bos_confirmed: bool,
+    ma_yes: bool,
+    overextended: bool,
+    wall_blocked: bool,
+    earn_buffer_days: float | None,
+    quote_bad: bool,
+    market_open: bool,
+) -> tuple[str, str]:
+    """
+    Replaces single overwritten action_status so CAUTION_EARNINGS no longer hides
+    TRIGGERED setups (BABA, MRK, XOM) or dead quotes (FDX OI 0 / NOC 170%).
+    """
+    if bos_confirmed and ma_yes:
+        chart_status = "TRIGGERED"
+    elif ma_yes and not bos_confirmed:
+        chart_status = "READY_PENDING_BOS"
+    else:
+        chart_status = "EARLY"
+
+    flags = []
+    if overextended:
+        flags.append("OVEREXT")
+    if wall_blocked:
+        flags.append("WALL_BLOCKED")
+    if earn_buffer_days is not None and not np.isnan(earn_buffer_days):
+        if earn_buffer_days <= 0:
+            flags.append("EARN_IN_DTE")
+        elif earn_buffer_days < 7:
+            flags.append(f"EARN_TIGHT_{int(earn_buffer_days)}d")
+    if quote_bad:
+        flags.append("ILLIQUID_QUOTE")
+    if not market_open:
+        flags.append("AFTER_HOURS")
+
+    return chart_status, (" | ".join(flags) if flags else "CLEAN")
+
+
+# 5. DUAL-HORIZON SPY REGIME: Fixes lagging daily 5&9MA on intraday pullback days
+def compute_regime_adjustment(
+    signal_dir: int,               # +1 for BULLISH, -1 for BEARISH
+    timeframe: str,
+    spy_daily_trend_dir: int,      # +1 above 5&9MA, -1 below 5&9MA, 0 mixed
+    spy_intraday_vwap_pct: float | None,  # (SPY - SPY_VWAP) / SPY_VWAP * 100
+    spy_day_chg_pct: float | None,        # (SPY - prev_close) / prev_close * 100
+) -> int:
+    """
+    Uses intraday SPY tape for 30M/1H/2H setups and blends both for 4H,
+    preventing a lagging daily MA from rewarding failing longs during a red drift.
+    """
+    intraday_dir = 0
+    if spy_intraday_vwap_pct is not None and spy_day_chg_pct is not None:
+        if spy_intraday_vwap_pct > 0.10 and spy_day_chg_pct > 0.10:
+            intraday_dir = 1
+        elif spy_intraday_vwap_pct < -0.10 and spy_day_chg_pct < -0.10:
+            intraday_dir = -1
+
+    if timeframe in ("30M", "1H", "2H") and intraday_dir != 0:
+        eff_dir = intraday_dir
+    elif timeframe == "4H" and intraday_dir != 0 and intraday_dir != spy_daily_trend_dir:
+        eff_dir = 0  # conflicting daily vs intraday -> neutral instead of ±8 skew
+    else:
+        eff_dir = spy_daily_trend_dir
+
+    if eff_dir == 0:
+        return 0
+    return 6 if signal_dir == eff_dir else -6
+
+
+# 6. SINGLE FETCH + CONSISTENT DIRECTION ACROSS DTE BUCKETS (fixes BA 1H Bear vs 1W Bull)
+def enforce_one_direction_per_ticker(rows_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Deduplicates conflicting directions across SWING_15_45 / POS_45_60 by keeping the
+    direction with the highest-scoring row (tiebreak: higher MTF confluence, then MA_YES).
+    Also flags any setup > 1.5x expected move from P2 even if MA-extension didn't fire.
+    """
+    out = rows_df.copy()
+    if "pct_from_p2" in out.columns and "exp_move_dte_pct" in out.columns:
+        p2_num = (
+            out["pct_from_p2"].astype(str).str.replace("%", "", regex=False).str.replace("+", "", regex=False)
+        )
+        p2_abs = pd.to_numeric(p2_num, errors="coerce").abs()
+        out["p2_stale_flag"] = p2_abs > (out["exp_move_dte_pct"] * 1.5)
+    else:
+        out["p2_stale_flag"] = False
+
+    out["_ma_yes"] = out["ma_confirm"].astype(str).str.contains(r"\(YES\)", regex=True).astype(int)
+    sort_cols = ["score"]
+    asc = [False]
+    if "confluence_count" in out.columns:
+        sort_cols.append("confluence_count")
+        asc.append(False)
+    sort_cols.append("_ma_yes")
+    asc.append(False)
+
+    best_dir = (
+        out.sort_values(sort_cols, ascending=asc)
+        .groupby("ticker")["signal"]
+        .first()
+    )
+    out = out[out["signal"] == out["ticker"].map(best_dir)].drop(columns=["_ma_yes"])
+    return out
 
 
 def _norm_cdf(x: float) -> float:
@@ -655,7 +905,7 @@ def compute_trade_levels(
 
 
 def get_market_trend() -> str:
-    global _spy_ret_20d
+    global _spy_ret_20d, _spy_daily_trend_dir, _spy_intraday_vwap_pct, _spy_day_chg_pct
     try:
         df_spy = yf.download("SPY", period="3mo", interval="1d", progress=False, auto_adjust=False)
         if df_spy.empty or len(df_spy) < MA_SLOW + 1:
@@ -664,15 +914,31 @@ def get_market_trend() -> str:
         close = df_spy["Close"]
         if len(close) >= 21:
             _spy_ret_20d = ((float(close.iloc[-1]) - float(close.iloc[-21])) / float(close.iloc[-21])) * 100.0
+        if len(close) >= 2 and float(close.iloc[-2]) > 0:
+            _spy_day_chg_pct = ((float(close.iloc[-1]) - float(close.iloc[-2])) / float(close.iloc[-2])) * 100.0
+
         ma5 = float(close.rolling(MA_FAST).mean().iloc[-1])
         ma9 = float(close.rolling(MA_SLOW).mean().iloc[-1])
         px = float(close.iloc[-1])
+
+        try:
+            df_spy_intra = yf.download("SPY", period="5d", interval="30m", progress=False, auto_adjust=False)
+            if not df_spy_intra.empty:
+                df_spy_intra = normalize_df(df_spy_intra)
+                _spy_intraday_vwap_pct = calc_session_vwap_dist(df_spy_intra, px)
+        except Exception:
+            _spy_intraday_vwap_pct = None
+
         if px > ma5 and px > ma9:
+            _spy_daily_trend_dir = 1
             return f"BULLISH (SPY ${px:.2f} > {MA_FAST}&{MA_SLOW}MA)"
         if px < ma5 and px < ma9:
+            _spy_daily_trend_dir = -1
             return f"BEARISH (SPY ${px:.2f} < {MA_FAST}&{MA_SLOW}MA)"
+        _spy_daily_trend_dir = 0
         return f"MIXED (SPY ${px:.2f})"
     except Exception:
+        _spy_daily_trend_dir = 0
         return "UNKNOWN"
 
 
@@ -762,16 +1028,27 @@ def bos_confirmation_info(df: pd.DataFrame, p1: int, p2: int, current_price: flo
     return lbl, round(mid_high, 2), round(dist_pct, 2)
 
 
-def vol_confirmation_info(df: pd.DataFrame, p1: int, p2: int, last_idx: int) -> tuple[str, float | None, float | None]:
+def vol_confirmation_info(
+    df: pd.DataFrame,
+    p1: int,
+    p2: int,
+    last_idx: int,
+    df_ts: pd.DataFrame | None = None,
+    timeframe: str = "1D",
+) -> tuple[str, float | None, float | None]:
     if "Volume" not in df.columns or df["Volume"].isna().all() or last_idx < 1:
         return "N/A", None, None
     v1 = float(df.loc[p1, "Volume"] or 0.0)
     v2 = float(df.loc[p2, "Volume"] or 0.0)
     p2_vol_ratio = (v2 / v1) if v1 > 0 else None
-    hist_slice = df.loc[max(0, last_idx - 20) : last_idx - 1, "Volume"]
-    vol_ma20 = float(hist_slice.mean()) if len(hist_slice) > 0 else 0.0
-    curr_vol = float(df.loc[last_idx, "Volume"] or 0.0)
-    rvol = (curr_vol / vol_ma20) if vol_ma20 > 0 else None
+
+    rvol_raw = calc_normalized_rvol(df_ts, timeframe) if df_ts is not None else np.nan
+    rvol = float(rvol_raw) if not np.isnan(rvol_raw) else None
+    if rvol is None:
+        hist_slice = df.loc[max(0, last_idx - 20) : last_idx - 1, "Volume"]
+        vol_ma20 = float(hist_slice.mean()) if len(hist_slice) > 0 else 0.0
+        curr_vol = float(df.loc[last_idx, "Volume"] or 0.0)
+        rvol = (curr_vol / vol_ma20) if vol_ma20 > 0 else None
 
     if rvol is None:
         rvol_tag = "VOL N/A"
@@ -1208,21 +1485,20 @@ def _pick_expiry_for_dte(
     earn_date: date | None = None,
 ) -> tuple[str | None, int]:
     today = datetime.now(timezone.utc).date()
-    in_window = []
-    for exp in expiries:
-        exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
-        dte = (exp_dt - today).days
-        if min_dte <= dte <= max_dte:
-            in_window.append((exp, exp_dt, dte, abs(dte - target_dte)))
+    days_to_earn = float((earn_date - today).days) if (PREFER_PRE_EARNINGS_EXP and earn_date is not None) else None
 
-    if in_window:
-        if PREFER_PRE_EARNINGS_EXP and earn_date is not None:
-            pre_earn = [x for x in in_window if x[1] < earn_date]
-            if pre_earn:
-                pre_earn.sort(key=lambda x: x[3])
-                return pre_earn[0][0], pre_earn[0][2]
-        in_window.sort(key=lambda x: x[3])
-        return in_window[0][0], in_window[0][2]
+    best_exp, best_dte = select_best_expiry(
+        expiries=expiries,
+        today=today,
+        min_dte=min_dte,
+        max_dte=max_dte,
+        target_dte=target_dte,
+        prefer_monthly_bonus_days=12,
+        days_to_earnings=days_to_earn,
+        min_pre_earn_buf=MIN_EARN_BUFFER_DAYS,
+    )
+    if best_exp is not None and best_dte is not None:
+        return best_exp, best_dte
 
     if HARD_FILTER_SWING_DTE:
         return None, 0
@@ -1532,30 +1808,42 @@ def suggest_option_play(
             w_try = abs(ms_try["strike"] - long_strike)
             if w_try <= 0:
                 continue
+            liq_eval_try = evaluate_spread_liquidity(
+                long_bid=ml["bid"], long_ask=ml["ask"], long_oi=ml["oi"],
+                short_bid=ms_try["bid"], short_ask=ms_try["ask"], short_oi=ms_try["oi"],
+                max_combo_slip_pct=use_max_slip,
+            )
             raw_d = ml["mid"] - ms_try["mid"]
             d_pct_w = (raw_d / w_try * 100.0) if raw_d > 0 else 0.0
             rr_try = ((w_try - raw_d) / raw_d) if raw_d >= MIN_OPTION_MID else -1.0
-            slip_try = None
-            if raw_d >= MIN_OPTION_MID and ml["ask"] > 0 and ms_try["bid"] > 0:
-                nat_d = ml["ask"] - ms_try["bid"]
-                slip_try = ((nat_d - raw_d) / raw_d) * 100.0
+            slip_try = None if np.isnan(liq_eval_try["combo_slip_pct"]) else liq_eval_try["combo_slip_pct"]
 
             width_ok = (MIN_DEBIT_PCT_WIDTH <= d_pct_w <= MAX_DEBIT_PCT_WIDTH) and (rr_try >= MIN_DEBIT_RR_RATIO)
-            slip_ok = (slip_try is not None) and (slip_try <= use_max_slip)
+            slip_ok = liq_eval_try["quote_ok"] and (not liq_eval_try["recommend_outright"])
             tier = (
-                0 if (ok_s_try and width_ok and slip_ok) else
+                0 if (slip_ok and width_ok) else
                 1 if (ok_s_try and width_ok) else
                 2 if (ms_try["bid"] > 0 and raw_d >= MIN_OPTION_MID and width_ok) else
                 3
             )
             sort_key = (tier, slip_try if slip_try is not None else 9999.0, float(crow["_dist"]))
             if best_pack is None or sort_key < best_pack[0]:
-                best_pack = (sort_key, ok_s_try, flags_s_try, ms_try)
+                best_pack = (sort_key, ok_s_try, flags_s_try, ms_try, liq_eval_try)
 
         if best_pack is None:
             return populate_single(df_opt.iloc[pref_idx], f"{note_prefix}{prefix_str}Buy ", allow_high_conv=allow_high_conv, note_suffix=note_suffix)
 
-        _, ok_s, flags_s, ms = best_pack
+        _, ok_s, flags_s, ms, liq_eval = best_pack
+
+        # Revert to OUTRIGHT if the short leg is not meaningful or is truly illiquid
+        if liq_eval["recommend_outright"]:
+            return populate_single(
+                long_row,
+                f"{note_prefix}{prefix_str}Buy ",
+                allow_high_conv=allow_high_conv,
+                note_suffix=f"{note_suffix} [Reverted: Short Leg]",
+            )
+
         short_strike = ms["strike"]
         width = abs(short_strike - long_strike)
         raw_debit = ml["mid"] - ms["mid"]
@@ -1571,18 +1859,21 @@ def suggest_option_play(
         if debit_pct_of_width is None or not (MIN_DEBIT_PCT_WIDTH <= debit_pct_of_width <= MAX_DEBIT_PCT_WIDTH):
             spread_flags.append("Skewed Debit!")
 
-        ok_all = ok_l and ok_s and not any(x in spread_flags for x in ("Stub Quote!", "Bad Quote!", "Strike Far!", "Skewed Debit!"))
+        # Judge spread liquidity via combo slippage + dollar width rather than raw short-leg %
+        if liq_eval["quote_ok"] and "Wide Sprd!" in flags_s and (ms["ask"] - ms["bid"]) <= 0.50:
+            spread_flags = [f for f in spread_flags if f != "Wide Sprd!"]
+
+        ok_all = ok_l and liq_eval["quote_ok"] and not any(
+            x in spread_flags for x in ("Stub Quote!", "Bad Quote!", "Strike Far!", "Skewed Debit!")
+        )
         debit = max(0.0, raw_debit)
         max_profit = max(0.0, width - debit)
         debit_rr = (max_profit / debit) if debit >= MIN_OPTION_MID else None
 
-        net_spread_slippage_pct = None
-        if debit >= MIN_OPTION_MID and ml["ask"] > 0 and ms["bid"] > 0:
-            nat_debit = ml["ask"] - ms["bid"]
-            net_spread_slippage_pct = round(((nat_debit - debit) / debit) * 100.0, 1)
-            if net_spread_slippage_pct > use_max_slip:
-                spread_flags.append(f"High Slip {net_spread_slippage_pct:.1f}%!")
-                ok_all = False
+        net_spread_slippage_pct = None if np.isnan(liq_eval["combo_slip_pct"]) else round(float(liq_eval["combo_slip_pct"]), 1)
+        if net_spread_slippage_pct is not None and net_spread_slippage_pct > use_max_slip:
+            spread_flags.append(f"High Slip {net_spread_slippage_pct:.1f}%!")
+            ok_all = False
 
         be = long_strike + debit if is_bull else long_strike - debit
         be_pct = ((be - current_price) / current_price) * 100.0 if current_price > 0 and debit > 0 else None
@@ -1729,13 +2020,16 @@ def compute_score(s: dict) -> int:
     if (is_bull and "Leader" in rs_str) or ((not is_bull) and "Weak" in rs_str):
         score += 5
 
-    mkt_dir = "BULLISH" if is_bull else "BEARISH"
-    mkt_t = s.get("mkt_trend", "")
-    if mkt_dir in mkt_t:
-        score += 8
-    elif ("BULLISH" in mkt_t or "BEARISH" in mkt_t) and s.get("timeframe") in COUNTER_MKT_INTRADAY_TFS:
-        score -= COUNTER_MKT_PENALTY
+    # Dual-horizon SPY regime adjustment (replaces lagging daily-only MA check on intraday TFs)
+    score += compute_regime_adjustment(
+        signal_dir=1 if is_bull else -1,
+        timeframe=s.get("timeframe", "1D"),
+        spy_daily_trend_dir=_spy_daily_trend_dir,
+        spy_intraday_vwap_pct=_spy_intraday_vwap_pct,
+        spy_day_chg_pct=_spy_day_chg_pct,
+    )
 
+    mkt_dir = "BULLISH" if is_bull else "BEARISH"
     sec = s.get("sector_trend", "")
     if mkt_dir in sec:
         score += 7
@@ -1847,6 +2141,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src
     if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
 
+    df_ts = df.copy()
     df = df.copy()
     df["RSI"] = wilder_rsi(df["Close"], RSI_PERIOD)
     df["MA5"] = df["Close"].rolling(MA_FAST).mean()
@@ -1895,7 +2190,9 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src
 
                 if ok:
                     bos_lbl, bos_lvl, dist_to_bos_pct = bos_confirmation_info(df, p1, p2, current_price, direction)
-                    vol_lbl, rvol, p2_vol_ratio = vol_confirmation_info(df, p1, p2, last_idx)
+                    vol_lbl, rvol, p2_vol_ratio = vol_confirmation_info(
+                        df, p1, p2, last_idx, df_ts=df_ts, timeframe=timeframe
+                    )
                     close_loc_pct, candle_tag = calc_candle_close_loc(df.loc[last_idx], direction)
                     pct_from_p2 = ((current_price - price2) / price2) * 100.0 if price2 else 0.0
                     signals.append({
@@ -2280,6 +2577,19 @@ def main() -> None:
                 elif s.get("candle_tag") == "REJECT_WICK":
                     s["action_status"] = "WAIT_CANDLE"
 
+            # Decoupled chart_status + risk_flags
+            chart_status, risk_flags = build_split_status(
+                bos_confirmed=bool(s.get("bos_confirmed_flag")),
+                ma_yes=("(YES)" in s["ma_confirm"]),
+                overextended=is_overextended,
+                wall_blocked=(sr_blocked or dealer_wall_blocked),
+                earn_buffer_days=earn.get("earn_buffer_days"),
+                quote_bad=has_severe_quote,
+                market_open=market_open,
+            )
+            s["chart_status"] = chart_status
+            s["risk_flags"] = risk_flags
+
             s["earnings_info"] = earn["summary"]
             s["earn_in_dte"] = earn["earn_in_dte"]
             s["days_to_earnings"] = earn["days_to_earnings"]
@@ -2389,7 +2699,8 @@ def main() -> None:
     print("FUNNEL:", dict(funnel))
 
     cols = [
-        "score", "action_status", "blockers", "dte_bucket", "is_best_tf_for_ticker",
+        "score", "action_status", "chart_status", "risk_flags", "blockers", "p2_stale_flag",
+        "dte_bucket", "is_best_tf_for_ticker",
         "ticker", "timeframe", "signal", "div_type", "mtf_confluence",
         "bos_confirm", "dist_to_bos_pct", "bos_confirmed_flag",
         "ma_confirm", "sr_check", "vol_confirm", "low_rvol_mode",
@@ -2418,9 +2729,10 @@ def main() -> None:
         "vwap_dist_pct", "close_loc_pct", "candle_tag", "open_gap_pct",
     ]
     if filtered_signals:
-        df_out = pd.DataFrame(filtered_signals).sort_values(
-            by=["score", "confluence_count"], ascending=[False, False]
-        )
+        df_out = pd.DataFrame(filtered_signals)
+        # Enforce a single consistent direction per ticker across DTE buckets + compute p2_stale_flag
+        df_out = enforce_one_direction_per_ticker(df_out)
+        df_out = df_out.sort_values(by=["score", "confluence_count"], ascending=[False, False])
         df_out["is_best_tf_for_ticker"] = ~df_out.duplicated(subset=["ticker", "dte_bucket"], keep="first")
         if KEEP_BEST_TF_ONLY:
             df_out = df_out[df_out["is_best_tf_for_ticker"] == True].copy()
@@ -2430,7 +2742,7 @@ def main() -> None:
         print(f"Found {len(df_out)} unique setup(s) across 7-60 DTE ({new_signals_count} new) — saved to {OUTPUT_CSV}:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "moneyness_pct", "debit_pct_of_width", "opt_rr_to_t2", "net_spread_slippage_pct", "total_flow_vol", "blockers"]
+                ["score", "chart_status", "risk_flags", "dte_bucket", "ticker", "timeframe", "signal", "moneyness_pct", "debit_pct_of_width", "opt_rr_to_t2", "net_spread_slippage_pct", "total_flow_vol", "blockers"]
             ].head(25).to_string(index=False)
         )
     else:
