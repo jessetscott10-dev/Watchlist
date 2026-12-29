@@ -108,10 +108,10 @@ ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT = 8.0
 ACTIONABLE_MAX_SLIP_PCT = 12.0
 HARD_QUOTE_SCORE_CAP = 25
 
-MAX_MONEYNESS_PCT = 5.0                  # Prevent deep ITM/OTM index drift (e.g., DEO $85C, NBIS $100C)
+MAX_MONEYNESS_PCT = 5.0                  # Prevent deep ITM/OTM drift
 MIN_OUTRIGHT_ABS_DELTA = 0.35
 MAX_OUTRIGHT_ABS_DELTA = 0.72
-MIN_DEBIT_PCT_WIDTH = 15.0               # Reject stub debit spreads (e.g., REFI 2.8%)
+MIN_DEBIT_PCT_WIDTH = 15.0               # Reject stub debit spreads
 MAX_DEBIT_PCT_WIDTH = 65.0               # Reject overpriced debit spreads
 MIN_DEBIT_RR_RATIO = 0.80                # Minimum max_profit / debit target
 
@@ -173,7 +173,8 @@ NO_EARNINGS_TICKERS = {
 
 NO_OPTIONS_TICKERS = {"^VIX", "DX-Y.NYB", "BTC-USD", "ETH-USD", "SOL-USD", "HYG", "JNK"}
 
-OUTPUT_CSV = "output/rsi_divergences_v4.csv"
+# Restored original path so existing GitHub Actions workflows pick it up directly
+OUTPUT_CSV = "output/rsi_divergences.csv"
 SEEN_FILE = "seen_multi_rsi.json"
 IV_LOG_FILE = "iv_log.csv"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
@@ -1109,7 +1110,6 @@ def get_expiry_metrics_and_flow(
             if float(fp_near[p_col].sum()) > 0:
                 top_put_strike = float(fp_near.sort_values(p_col, ascending=False).iloc[0]["strike"])
 
-        # Gate P/C flow interpretation on minimum combined volume to kill thin-chain spikes
         if total_flow_vol < MIN_FLOW_TOTAL_VOL:
             align = f"FLOW_THIN (V={total_flow_vol})"
             flow_conflict = False
@@ -1365,7 +1365,6 @@ def suggest_option_play(
     df_opt = df_opt.sort_values("strike").reset_index(drop=True)
     atm_idx = int((df_opt["strike"] - current_price).abs().idxmin())
     pref_idx = max(0, atm_idx - 1) if is_bull else min(len(df_opt) - 1, atm_idx + 1)
-    # Clamp pref_idx to ATM if 1 strike away exceeds MAX_MONEYNESS_PCT
     if current_price > 0 and abs(float(df_opt.iloc[pref_idx]["strike"]) - current_price) / current_price * 100.0 > MAX_MONEYNESS_PCT:
         pref_idx = atm_idx
 
@@ -1376,7 +1375,6 @@ def suggest_option_play(
     def _moneyness_pct(strike_val: float) -> float:
         if current_price <= 0:
             return 0.0
-        # Negative = ITM, Positive = OTM
         raw = (strike_val - current_price) / current_price * 100.0
         return round(raw if is_bull else -raw, 2)
 
@@ -1388,7 +1386,6 @@ def suggest_option_play(
         return round(ratio, 2), lbl
 
     def _pick_best_single_idx(start_idx: int, target_abs_delta: float = 0.55) -> int:
-        # Moneyness-bounded search prevents DEO $85C / NBIS $100C drift
         offsets = [0, -1, 1, -2, 2, -3, 3] if is_bull else [0, 1, -1, 2, -2, 3, -3]
         best_cand = None
         best_score = float("inf")
@@ -1513,7 +1510,6 @@ def suggest_option_play(
         if cands.empty:
             return populate_single(df_opt.iloc[pref_idx], f"{note_prefix}{prefix_str}Buy ", allow_high_conv=allow_high_conv, note_suffix=note_suffix)
 
-        # Target width proportional to expected move (capped 4%..12%), minimizing net spread slippage
         if exp_dte_pct and exp_dte_pct > 0:
             tgt_width_pct = max(4.0, min(12.0, exp_dte_pct * 0.75))
         else:
@@ -1687,7 +1683,6 @@ def compute_score(s: dict) -> int:
     use_min_oi = SHORT_MIN_OI if is_short_dte else MIN_OPEN_INTEREST
     use_max_sprd = SHORT_MAX_SPREAD_PCT if is_short_dte else MAX_SPREAD_PCT
 
-    # Calibrated to empirical feature hit-rates
     if s["bos_confirm"].startswith("CONFIRMED"):
         score += 15
     if "(YES)" in s["ma_confirm"]:
@@ -1697,7 +1692,6 @@ def compute_score(s: dict) -> int:
     if s.get("div_type") == "REGULAR":
         score += 2
 
-    # Volume-gated, skew-calibrated P/C flow
     if s.get("flow_conflict"):
         score -= HARD_FLOW_CONFLICT_PENALTY
     elif "FLOW_THIN" in s["options_flow"]:
@@ -1709,7 +1703,6 @@ def compute_score(s: dict) -> int:
     elif "MIXED" in s["options_flow"]:
         score += 3
 
-    # Overextended penalty (unconfirmed BOS > 3% away)
     if (not s.get("bos_confirmed_flag")) and s.get("dist_to_bos_pct") is not None and s["dist_to_bos_pct"] > MAX_DIST_TO_BOS_PCT:
         score -= 12
 
@@ -1799,7 +1792,6 @@ def compute_score(s: dict) -> int:
         elif rvol < ACTIONABLE_MIN_RVOL:
             score -= 8
 
-    # Empirical DI / ADX weighting
     adx = s.get("adx_14")
     pdi = s.get("plus_di")
     mdi = s.get("minus_di")
@@ -1979,7 +1971,7 @@ def save_seen(seen: dict[str, dict]) -> None:
 
 
 def main() -> None:
-    os.makedirs("output", exist_ok=True)
+    os.makedirs(os.path.dirname(OUTPUT_CSV) or ".", exist_ok=True)
     seen = load_seen()
     seen_dirty = False
     all_signals = []
@@ -2167,7 +2159,6 @@ def main() -> None:
             s["vega"] = opt_res["vega"]
             s["edge_check"] = opt_res["edge_check"]
 
-            # Hard quote / OI / vol / strike / debit-width gate on BOTH legs
             severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!", "Strike Far!", "Strike Delta!", "Zero Vol!", "Skewed Debit!")
             max_sprd_allowed = (
                 ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT
@@ -2283,7 +2274,6 @@ def main() -> None:
             s["market_open"] = market_open
             s["quote_is_stale"] = not market_open
 
-            # Surface EVERY concurrent blocker so CAUTION_EARNINGS never hides bad execution
             blk: list[str] = []
             if earn.get("earn_in_dte"):
                 blk.append("EARN_IN_DTE")
@@ -2420,7 +2410,7 @@ def main() -> None:
         )
     else:
         pd.DataFrame(columns=cols).to_csv(OUTPUT_CSV, index=False)
-        print("No qualifying 7-60 DTE RSI divergences found.")
+        print(f"No qualifying 7-60 DTE RSI divergences found — empty header CSV saved to {OUTPUT_CSV}.")
 
     if seen_dirty:
         save_seen(seen)
