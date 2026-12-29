@@ -99,6 +99,7 @@ SHORT_MAX_NET_SLIPPAGE_PCT = 8.0
 SHORT_MIN_OI = 200
 SHORT_MIN_POP_PCT = 40.0
 SHORT_REQUIRE_ACTIONABLE = True
+SHORT_DROP_ILLIQUID = True               # Drop non-liquid 7-14 DTE rows instead of keeping dead picks
 
 # Core Swing / Position Liquidity, Slippage & Strike Guardrails (15-60 DTE)
 MAX_SPREAD_PCT = 10.0
@@ -115,12 +116,14 @@ MIN_DEBIT_PCT_WIDTH = 15.0               # Reject stub debit spreads
 MAX_DEBIT_PCT_WIDTH = 65.0               # Reject overpriced debit spreads
 MIN_DEBIT_RR_RATIO = 0.80                # Minimum max_profit / debit target
 
-ACTIONABLE_MIN_WALL_DIST_PCT = 2.0
-ACTIONABLE_MIN_SR_DIST_PCT = 1.5
+ACTIONABLE_MIN_WALL_DIST_PCT = 1.25      # Lowered from 2.0 to avoid blocking nearby breakouts
+ACTIONABLE_MIN_SR_DIST_PCT = 0.75        # Lowered from 1.5 to avoid blocking round-number setups
 ACTIONABLE_MIN_OPT_RR_T1 = 0.50
-SWING_POS_MIN_OPT_RR_T1 = 0.50
+SWING_POS_MIN_OPT_RR_T2 = 0.50           # 15-60 DTE evaluated on T2 rather than minor pivot T1
 MAX_DIST_TO_BOS_PCT = 3.0
 OVEREXTENDED_SCORE_CAP = 35
+COUNTER_MKT_INTRADAY_TFS = {"30M", "1H", "2H"}
+COUNTER_MKT_PENALTY = 8                  # Intraday counter-trend penalty when SPY is trending
 
 ACTIONABLE_MIN_RVOL = 0.75
 LOW_RVOL_HARD_GATE = 0.70
@@ -559,7 +562,7 @@ def get_sr_context(
             return "CLEAR (Blue Sky)", None, None
         nearest_p, nearest_lbl = min(candidates, key=lambda x: x[0])
         dist_pct = ((nearest_p - current_price) / current_price) * 100.0
-        tight_wall = dist_pct < 1.0 and be_pct is not None and dist_pct < abs(be_pct)
+        tight_wall = dist_pct < ACTIONABLE_MIN_SR_DIST_PCT and be_pct is not None and dist_pct < abs(be_pct)
         flag = "WALL! " if tight_wall else ("WATCH_T1 " if dist_pct < 1.5 else "CLEAR ")
         return f"{flag}({nearest_lbl} ${nearest_p:.2f}, +{dist_pct:.1f}%)", round(nearest_p, 2), round(dist_pct, 2)
     else:
@@ -570,7 +573,7 @@ def get_sr_context(
             return "CLEAR (No Floor)", None, None
         nearest_p, nearest_lbl = max(candidates, key=lambda x: x[0])
         dist_pct = ((current_price - nearest_p) / current_price) * 100.0
-        tight_wall = dist_pct < 1.0 and be_pct is not None and dist_pct < abs(be_pct)
+        tight_wall = dist_pct < ACTIONABLE_MIN_SR_DIST_PCT and be_pct is not None and dist_pct < abs(be_pct)
         flag = "WALL! " if tight_wall else ("WATCH_T1 " if dist_pct < 1.5 else "CLEAR ")
         return f"{flag}({nearest_lbl} ${nearest_p:.2f}, -{dist_pct:.1f}%)", round(nearest_p, 2), round(dist_pct, 2)
 
@@ -1727,8 +1730,12 @@ def compute_score(s: dict) -> int:
         score += 5
 
     mkt_dir = "BULLISH" if is_bull else "BEARISH"
-    if mkt_dir in s.get("mkt_trend", ""):
+    mkt_t = s.get("mkt_trend", "")
+    if mkt_dir in mkt_t:
         score += 8
+    elif ("BULLISH" in mkt_t or "BEARISH" in mkt_t) and s.get("timeframe") in COUNTER_MKT_INTRADAY_TFS:
+        score -= COUNTER_MKT_PENALTY
+
     sec = s.get("sector_trend", "")
     if mkt_dir in sec:
         score += 7
@@ -1766,13 +1773,15 @@ def compute_score(s: dict) -> int:
         elif rr < 1.0:
             score -= 3
 
-    opt_rr_t1 = s.get("opt_rr_to_t1")
-    if opt_rr_t1 is not None:
-        if opt_rr_t1 <= 0:
+    # Use T1 for SHORT_7_14 tactical trades; use T2 for 15-60 DTE swing/position trades
+    eval_opt_rr = s.get("opt_rr_to_t1") if is_short_dte else s.get("opt_rr_to_t2")
+    min_opt_rr = ACTIONABLE_MIN_OPT_RR_T1 if is_short_dte else SWING_POS_MIN_OPT_RR_T2
+    if eval_opt_rr is not None:
+        if eval_opt_rr <= 0:
             score -= 20
-        elif opt_rr_t1 < SWING_POS_MIN_OPT_RR_T1:
+        elif eval_opt_rr < min_opt_rr:
             score -= 12
-        elif opt_rr_t1 >= 0.5:
+        elif eval_opt_rr >= 0.5:
             score += 5
 
     cp = s.get("current_price") or 0.0
@@ -2028,9 +2037,10 @@ def main() -> None:
         for bucket_name, b_min, b_max, b_target in DTE_BUCKETS:
             s = dict(s_base)
             s["dte_bucket"] = bucket_name
-            use_min_oi = SHORT_MIN_OI if bucket_name == "SHORT_7_14" else MIN_OPEN_INTEREST
+            is_short_dte = (bucket_name == "SHORT_7_14")
+            use_min_oi = SHORT_MIN_OI if is_short_dte else MIN_OPEN_INTEREST
 
-            if bucket_name == "SHORT_7_14" and SHORT_REQUIRE_ACTIONABLE:
+            if is_short_dte and SHORT_REQUIRE_ACTIONABLE:
                 if not (s["bos_confirm"].startswith("CONFIRMED") and "(YES)" in s["ma_confirm"]):
                     funnel["drop_short_unconfirmed"] += 1
                     continue
@@ -2080,6 +2090,15 @@ def main() -> None:
             if opt_res["opt_exp"] is None or opt_res["opt_structure"] == "NONE" or opt_res["action_status"] == "NONE":
                 funnel["drop_no_dte_or_chain"] += 1
                 continue
+
+            # Hard liquidity gate on SHORT_7_14 to avoid dead rows
+            if is_short_dte and SHORT_DROP_ILLIQUID:
+                if (
+                    opt_res["oi"] is None or opt_res["oi"] < SHORT_MIN_OI
+                    or opt_res["spread_pct"] is None or opt_res["spread_pct"] > SHORT_MAX_SPREAD_PCT
+                ):
+                    funnel["drop_short_illiquid"] += 1
+                    continue
 
             earn = opt_res["earn_info"]
             if SKIP_EARNINGS_IN_DTE and earn.get("earn_in_dte"):
@@ -2242,14 +2261,17 @@ def main() -> None:
             if s["action_status"] == "READY_PENDING_BOS" and (sr_blocked or dealer_wall_blocked):
                 s["action_status"] = "WALL_BLOCKED"
 
+            eval_rr = s.get("opt_rr_to_t1") if is_short_dte else s.get("opt_rr_to_t2")
+            min_rr = ACTIONABLE_MIN_OPT_RR_T1 if is_short_dte else SWING_POS_MIN_OPT_RR_T2
+
             if bucket_name in ("SWING_15_45", "POS_45_60") and s["action_status"] in ("TRIGGERED", "READY_PENDING_BOS"):
-                if s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < SWING_POS_MIN_OPT_RR_T1:
+                if eval_rr is not None and eval_rr < min_rr:
                     s["action_status"] = "WATCH_RR"
 
             if s["action_status"] == "TRIGGERED":
                 if sr_blocked or dealer_wall_blocked:
                     s["action_status"] = "WALL_BLOCKED"
-                elif s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < ACTIONABLE_MIN_OPT_RR_T1:
+                elif eval_rr is not None and eval_rr < min_rr:
                     s["action_status"] = "WATCH_RR"
                 elif s.get("rvol") is not None and s["rvol"] < LOW_RVOL_HARD_GATE:
                     s["action_status"] = "WAIT_VOL"
@@ -2293,8 +2315,10 @@ def main() -> None:
                 blk.append("BAD_DEBIT_WIDTH")
             if marker_fail and not (zero_vol_fail or strike_fail or debit_w_fail):
                 blk.append("BAD_QUOTE")
-            if s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < SWING_POS_MIN_OPT_RR_T1:
+            if is_short_dte and s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < ACTIONABLE_MIN_OPT_RR_T1:
                 blk.append(f"RR_T1_{s['opt_rr_to_t1']:.2f}")
+            elif (not is_short_dte) and s.get("opt_rr_to_t2") is not None and s["opt_rr_to_t2"] < SWING_POS_MIN_OPT_RR_T2:
+                blk.append(f"RR_T2_{s['opt_rr_to_t2']:.2f}")
             if is_overextended:
                 blk.append(f"OVEREXT_{s['dist_to_bos_pct']:.1f}%")
             if s.get("sr_check") == "SHORT_HIST":
@@ -2321,7 +2345,8 @@ def main() -> None:
             s["blockers"] = " | ".join(blk) if blk else "CLEAN"
 
             s["score"] = compute_score(s)
-            if has_severe_quote:
+            # Only apply the hard quote score cap during live market hours
+            if has_severe_quote and market_open:
                 s["score"] = min(s["score"], HARD_QUOTE_SCORE_CAP)
             elif is_overextended:
                 s["score"] = min(s["score"], OVEREXTENDED_SCORE_CAP)
@@ -2405,7 +2430,7 @@ def main() -> None:
         print(f"Found {len(df_out)} unique setup(s) across 7-60 DTE ({new_signals_count} new) — saved to {OUTPUT_CSV}:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "moneyness_pct", "debit_pct_of_width", "opt_rr_to_t1", "net_spread_slippage_pct", "total_flow_vol", "blockers"]
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "moneyness_pct", "debit_pct_of_width", "opt_rr_to_t2", "net_spread_slippage_pct", "total_flow_vol", "blockers"]
             ].head(25).to_string(index=False)
         )
     else:
