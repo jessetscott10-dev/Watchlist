@@ -4,16 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       max_tickers:
-        description: "Max tickers to scan (leave 500 for fast run, or higher)"
+        description: "Max tickers to scan"
         required: false
-        default: "500"
-  schedule:
-    - cron: "0 20 * * 0"
+        default: "150"
 
 jobs:
   run-scanner:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -31,16 +29,10 @@ jobs:
 
       - name: Run Long-Term Scanner
         env:
-          MAX_TICKERS: ${{ github.event.inputs.max_tickers || '500' }}
-          GITHUB_CSV_URL: ${{ secrets.GITHUB_CSV_URL }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          GMAIL_USER: ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          MAX_TICKERS: ${{ github.event.inputs.max_tickers || '150' }}
         run: python long_term_scanner.py
 
-      - name: Upload Top 50 CSV artifact
-        if: always()
+      - name: Upload Top 50 CSV
         uses: actions/upload-artifact@v4
         with:
           name: top-50-long-term-plays
