@@ -314,7 +314,8 @@ def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: floa
         idx_dates = pd.to_datetime(df_intraday.index).date
         last_date = idx_dates[-1]
         today_bars = df_intraday[idx_dates == last_date]
-        if today_bars.empty:
+        # Require at least 2 bars so 10:00 AM open or thin after-hours doesn't distort VWAP
+        if len(today_bars) < 2:
             return None
         vol = today_bars["Volume"].fillna(0.0)
         tot_vol = float(vol.sum())
@@ -324,7 +325,11 @@ def calc_session_vwap_dist(df_intraday: pd.DataFrame | None, current_price: floa
         vwap = float((tp * vol).sum() / tot_vol)
         if vwap <= 0:
             return None
-        return round(((current_price - vwap) / vwap) * 100.0, 2)
+        dist = ((current_price - vwap) / vwap) * 100.0
+        # Guard against corrupted after-hours prints
+        if abs(dist) > 25.0:
+            return None
+        return round(dist, 2)
     except Exception:
         return None
 
@@ -1650,7 +1655,7 @@ def compute_score(s: dict) -> int:
     if rvol is not None and rvol < ACTIONABLE_MIN_RVOL:
         score -= 10
 
-    # ADX/DMI trend vs chop scoring
+    # ADX/DMI trend vs chop scoring (penalizes strong opposing trend)
     adx = s.get("adx_14")
     pdi = s.get("plus_di")
     mdi = s.get("minus_di")
@@ -1660,6 +1665,8 @@ def compute_score(s: dict) -> int:
         elif adx >= ADX_TREND_THRESHOLD and pdi is not None and mdi is not None:
             if (is_bull and pdi > mdi) or ((not is_bull) and mdi > pdi):
                 score += 5
+            elif (is_bull and mdi > pdi) or ((not is_bull) and pdi > mdi):
+                score -= 6  # Opposing strong trend
 
     # BBW Squeeze bonus (coiled for expansion)
     if s.get("bbw_state") == "SQUEEZE":
@@ -1671,9 +1678,9 @@ def compute_score(s: dict) -> int:
     elif s.get("candle_tag") == "STRONG_CLOSE":
         score += 3
 
-    # Intraday VWAP extension penalty
+    # Intraday VWAP extension penalty (only when market is open)
     vwap_d = s.get("vwap_dist_pct")
-    if vwap_d is not None:
+    if vwap_d is not None and s.get("market_open", False):
         if (is_bull and vwap_d > VWAP_EXTENDED_PCT) or ((not is_bull) and vwap_d < -VWAP_EXTENDED_PCT):
             score -= 5
 
@@ -1695,7 +1702,7 @@ def format_age_label(days_ago: float, timeframe: str) -> str:
     return f"{days_ago / 7.0:.1f}w ago" if timeframe == "1W" else f"{days_ago:.1f}d ago"
 
 
-def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dict]:
+def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src: pd.DataFrame | None = None) -> list[dict]:
     if len(df) < max(RSI_PERIOD, MA_SLOW) + PIVOT_LEFT + PIVOT_RIGHT + 10:
         return []
 
@@ -1715,7 +1722,8 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame) -> list[dic
 
     adx_info = calc_adx_dmi(df, ADX_PERIOD)
     bbw_pct, bbw_state = calc_bbw_squeeze(df, BBW_PERIOD, BBW_LOOKBACK)
-    vwap_dist_pct = calc_session_vwap_dist(df, current_price) if timeframe in ("30M", "1H", "2H", "4H") else None
+    vwap_src = df_vwap_src if df_vwap_src is not None else df
+    vwap_dist_pct = calc_session_vwap_dist(vwap_src, current_price) if timeframe in ("30M", "1H", "2H", "4H") else None
 
     max_days = (MAX_WEEKS_AFTER_P2 * 7.0) if timeframe == "1W" else MAX_DAYS_AFTER_P2
     signals = []
@@ -1853,10 +1861,10 @@ def main() -> None:
             df_30m = yf.download(ticker, period="60d", interval="30m", progress=False, auto_adjust=False)
             if not df_30m.empty:
                 df_30m = normalize_df(df_30m)
-                all_signals.extend(check_divergences(ticker, "30M", df_30m))
-                all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_30m, "1h")))
-                all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_30m, "2h")))
-                all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_30m, "4h")))
+                all_signals.extend(check_divergences(ticker, "30M", df_30m, df_vwap_src=df_30m))
+                all_signals.extend(check_divergences(ticker, "1H", resample_ohlcv(df_30m, "1h"), df_vwap_src=df_30m))
+                all_signals.extend(check_divergences(ticker, "2H", resample_ohlcv(df_30m, "2h"), df_vwap_src=df_30m))
+                all_signals.extend(check_divergences(ticker, "4H", resample_ohlcv(df_30m, "4h"), df_vwap_src=df_30m))
         except Exception as e:
             print(f"DOWNLOAD ERROR ({ticker} 30M): {e}")
 
@@ -2152,7 +2160,7 @@ def main() -> None:
         "days_to_earnings", "earn_buffer_days", "earnings_implied_move_pct", "days_to_ex_div", "market_open",
         "vix_level", "vix_5d_chg_pct", "ma50_pct", "ma200_pct", "short_pct_float",
         "pc_vol_ratio", "call_wall", "put_wall",
-        # New technical context columns
+        # Technical context columns
         "adx_14", "plus_di", "minus_di", "bbw_pct", "bbw_state",
         "vwap_dist_pct", "close_loc_pct", "candle_tag", "open_gap_pct",
     ]
