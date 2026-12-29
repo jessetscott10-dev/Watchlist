@@ -99,31 +99,42 @@ SHORT_MAX_SPREAD_PCT = 6.0
 SHORT_MAX_NET_SLIPPAGE_PCT = 8.0
 SHORT_MIN_OI = 200
 SHORT_MIN_POP_PCT = 40.0
-SHORT_REQUIRE_ACTIONABLE = True         # Only BOS + MA confirmed setups enter 7-14 DTE
+SHORT_REQUIRE_ACTIONABLE = True          # Only BOS + MA confirmed setups enter 7-14 DTE
 
 # Core Swing / Position Liquidity & Slippage Guardrails (15-60 DTE)
 MAX_SPREAD_PCT = 10.0
 MAX_NET_SPREAD_SLIPPAGE_PCT = 10.0
-ACTIONABLE_MAX_SPREAD_PCT = 10.0        # Tightened from 15.0% -> 10.0%
-ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT = 8.0  # Tightened from 10.0% -> 8.0% for single-leg OUTRIGHT
-ACTIONABLE_MAX_SLIP_PCT = 10.0          # Tightened from 15.0% -> 10.0%
-ACTIONABLE_MIN_WALL_DIST_PCT = 2.0      # Wall-block if dealer call/put wall < 2.0% away
-ACTIONABLE_MIN_SR_DIST_PCT = 1.5        # Wall-block if S/R level < 1.5% away
-ACTIONABLE_MIN_OPT_RR_T1 = 0.50         # Downgrade TRIGGERED -> WATCH_RR if option R:R at T1 < 0.50
-ACTIONABLE_MIN_RVOL = 0.75              # Downgrade TRIGGERED -> WAIT_VOL if RVOL < 0.75x
-LOW_RVOL_THRESHOLD = 0.50               # Holiday / thin-tape mode threshold
-PC_CONFLICT_PENALTY = 10                # Score penalty when P/C vol ratio conflicts with signal
+ACTIONABLE_MAX_SPREAD_PCT = 10.0         # Hard cap for spread legs
+ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT = 8.0 # Tighter cap for single-leg OUTRIGHT
+ACTIONABLE_MAX_SLIP_PCT = 12.0           # Hard quote cap for net debit spread slippage
+HARD_QUOTE_SCORE_CAP = 25                # Cap score <= 25 when quote/slippage fails hard gate
+
+ACTIONABLE_MIN_WALL_DIST_PCT = 2.0       # Wall-block if dealer call/put wall < 2.0% away
+ACTIONABLE_MIN_SR_DIST_PCT = 1.5         # Wall-block if S/R level < 1.5% away
+ACTIONABLE_MIN_OPT_RR_T1 = 0.50          # Gate TRIGGERED -> WATCH_RR if option R:R at T1 < 0.50
+SWING_POS_MIN_OPT_RR_T1 = 0.50           # Required option R:R to T1 for SWING_15_45 & POS_45_60
+MAX_DIST_TO_BOS_PCT = 3.0                # Unconfirmed setups > 3% from BOS -> OVEREXTENDED
+OVEREXTENDED_SCORE_CAP = 35              # Cap score <= 35 for OVEREXTENDED rows
+
+ACTIONABLE_MIN_RVOL = 0.75               # Preferred RVOL for TRIGGERED
+LOW_RVOL_HARD_GATE = 0.70                # Automatically exclude RVOL < 0.70 from TRIGGERED
+LOW_RVOL_THRESHOLD = 0.50                # Holiday / thin-tape mode threshold
+
+PC_CONFLICT_PENALTY = 10                 # Standard P/C conflict penalty (AGAINST tag)
+HARD_FLOW_CONFLICT_BEAR_PC = 0.55        # Bearish setup with P/C < 0.55 -> FLOW_CONFLICT
+HARD_FLOW_CONFLICT_BULL_PC = 1.80        # Bullish setup with P/C > 1.80 -> FLOW_CONFLICT
+HARD_FLOW_CONFLICT_PENALTY = 15          # Flat score penalty for severe FLOW_CONFLICT
 
 # Trend / Volatility / Candle Quality Parameters (7-60 DTE Options)
 ADX_PERIOD = 14
-ADX_CHOP_THRESHOLD = 18.0               # ADX < 18 = choppy range (avoid OUTRIGHT theta bleed)
-ADX_TREND_THRESHOLD = 22.0              # ADX >= 22 + aligned DI = confirmed trend
+ADX_CHOP_THRESHOLD = 18.0                # ADX < 18 = choppy range (avoid OUTRIGHT theta bleed)
+ADX_TREND_THRESHOLD = 22.0               # ADX >= 22 + aligned DI = confirmed trend
 BBW_PERIOD = 20
 BBW_LOOKBACK = 120
-BBW_SQUEEZE_PCT = 20.0                  # Bottom 20% BBW = coiled for expansion
-BBW_EXPANDED_PCT = 80.0                 # Top 20% BBW = already expanded
-VWAP_EXTENDED_PCT = 2.5                 # Intraday distance from session VWAP > 2.5% = extended
-CANDLE_REJECT_LOC = 0.30                # Bull close in bottom 30% (or bear in top 30%) = rejection wick
+BBW_SQUEEZE_PCT = 20.0                   # Bottom 20% BBW = coiled for expansion
+BBW_EXPANDED_PCT = 80.0                  # Top 20% BBW = already expanded
+VWAP_EXTENDED_PCT = 2.5                  # Intraday distance from session VWAP > 2.5% = extended
+CANDLE_REJECT_LOC = 0.30                 # Bull close in bottom 30% (or bear in top 30%) = rejection wick
 
 MIN_POP_PCT = 35.0
 MIN_OPEN_INTEREST = 50
@@ -136,7 +147,7 @@ MAX_IV_PCT = 400.0
 HARD_FILTER_SWING_DTE = True
 PREFER_PRE_EARNINGS_EXP = True
 SKIP_EARNINGS_IN_DTE = False
-KEEP_BEST_TF_ONLY = True                # Keeps best TF per (ticker, dte_bucket)
+KEEP_BEST_TF_ONLY = True                 # Keeps best TF per (ticker, dte_bucket)
 MIN_EARN_BUFFER_DAYS = 7
 MIN_IV_LOG_DAYS = 20
 HIDE_ILLIQUID_PLAYS = False
@@ -1027,6 +1038,7 @@ def get_expiry_metrics_and_flow(
         "call_wall": None,
         "put_wall": None,
         "align": "NONE",
+        "flow_conflict": False,
     }
     expiries = _get_expiries(ticker)
     if not expiries or current_price <= 0:
@@ -1052,6 +1064,7 @@ def get_expiry_metrics_and_flow(
     top_call_strike: float | None = None
     top_put_strike: float | None = None
     align = "MIXED"
+    flow_conflict = False
     if not f_calls.empty and not f_puts.empty:
         lo_s = current_price * (1.0 - WALL_MAX_PCT_FROM_SPOT)
         hi_s = current_price * (1.0 + WALL_MAX_PCT_FROM_SPOT)
@@ -1087,9 +1100,21 @@ def get_expiry_metrics_and_flow(
 
         if pc_vol is not None:
             if direction == "bear":
-                align = "ALIGNED (Bear Flow)" if pc_vol >= 1.2 else ("AGAINST (Call Flow)" if 0 < pc_vol <= 0.8 else "MIXED")
+                if 0 < pc_vol < HARD_FLOW_CONFLICT_BEAR_PC:
+                    align = "AGAINST (FLOW_CONFLICT)"
+                    flow_conflict = True
+                elif 0 < pc_vol <= 0.8:
+                    align = "AGAINST (Call Flow)"
+                elif pc_vol >= 1.2:
+                    align = "ALIGNED (Bear Flow)"
             else:
-                align = "ALIGNED (Bull Flow)" if 0 < pc_vol <= 0.8 else ("AGAINST (Put Flow)" if pc_vol >= 1.2 else "MIXED")
+                if pc_vol > HARD_FLOW_CONFLICT_BULL_PC:
+                    align = "AGAINST (FLOW_CONFLICT)"
+                    flow_conflict = True
+                elif pc_vol >= 1.2:
+                    align = "AGAINST (Put Flow)"
+                elif 0 < pc_vol <= 0.8:
+                    align = "ALIGNED (Bull Flow)"
 
     target_exp = selected_expiry or flow_exp
     today = datetime.now(timezone.utc).date()
@@ -1150,6 +1175,7 @@ def get_expiry_metrics_and_flow(
         "call_wall": round(top_call_strike, 2) if top_call_strike is not None else None,
         "put_wall": round(top_put_strike, 2) if top_put_strike is not None else None,
         "align": align,
+        "flow_conflict": flow_conflict,
     }
     _flow_cache[cache_key] = res
     return res
@@ -1578,13 +1604,19 @@ def compute_score(s: dict) -> int:
     if s.get("div_type") == "REGULAR":
         score += 2
 
-    # P/C Vol Ratio alignment + explicit conflict penalty
-    if "ALIGNED" in s["options_flow"]:
+    # P/C Vol Ratio alignment + hard FLOW_CONFLICT penalty
+    if s.get("flow_conflict"):
+        score -= HARD_FLOW_CONFLICT_PENALTY
+    elif "ALIGNED" in s["options_flow"]:
         score += 10
     elif "AGAINST" in s["options_flow"]:
         score -= PC_CONFLICT_PENALTY
     elif "MIXED" in s["options_flow"]:
         score += 4
+
+    # Overextended penalty (unconfirmed BOS > 3% away)
+    if (not s.get("bos_confirmed_flag")) and s.get("dist_to_bos_pct") is not None and s["dist_to_bos_pct"] > MAX_DIST_TO_BOS_PCT:
+        score -= 12
 
     skew = s.get("iv_skew")
     if skew is not None:
@@ -1624,10 +1656,10 @@ def compute_score(s: dict) -> int:
     elif sprd is not None and sprd <= 20.0:
         score += 4
 
-    # Slippage penalty when net spread slippage exceeds 10%
+    # Slippage penalty when net spread slippage exceeds 12%
     slip = s.get("net_spread_slippage_pct")
     if slip is not None and slip > ACTIONABLE_MAX_SLIP_PCT:
-        score -= 10
+        score -= 15
 
     earn_buf = s.get("earn_buffer_days")
     if earn_buf is None or earn_buf >= MIN_EARN_BUFFER_DAYS:
@@ -1652,7 +1684,7 @@ def compute_score(s: dict) -> int:
     if opt_rr_t1 is not None:
         if opt_rr_t1 <= 0:
             score -= 20
-        elif opt_rr_t1 < ACTIONABLE_MIN_OPT_RR_T1:
+        elif opt_rr_t1 < SWING_POS_MIN_OPT_RR_T1:
             score -= 12
         elif opt_rr_t1 >= 0.5:
             score += 5
@@ -1672,9 +1704,11 @@ def compute_score(s: dict) -> int:
     rvol = s.get("rvol")
     if rvol is not None:
         if rvol < LOW_RVOL_THRESHOLD and s.get("dte_bucket") == "SWING_15_45":
-            score -= 16  # Prefer POS_45_60 in thin holiday/low-RVOL tape
+            score -= 16
+        elif rvol < LOW_RVOL_HARD_GATE:
+            score -= 12
         elif rvol < ACTIONABLE_MIN_RVOL:
-            score -= 10
+            score -= 8
 
     # ADX/DMI trend vs chop scoring (penalizes strong opposing trend)
     adx = s.get("adx_14")
@@ -1786,7 +1820,7 @@ def check_divergences(ticker: str, timeframe: str, df: pd.DataFrame, df_vwap_src
                         "bos_confirmed_flag": bos_lbl.startswith("CONFIRMED"),
                         "vol_confirm": vol_lbl,
                         "rvol": rvol,
-                        "low_rvol_mode": bool(rvol is not None and rvol < LOW_RVOL_THRESHOLD),
+                        "low_rvol_mode": bool(rvol is not None and rvol < LOW_RVOL_HARD_GATE),
                         "p2_vol_ratio": p2_vol_ratio,
                         "ma_confirm": ma_confirmation_label(current_price, current_ma5, current_ma9, direction),
                         "pct_from_p2": f"{pct_from_p2:+.2f}%",
@@ -1977,6 +2011,7 @@ def main() -> None:
                 daily_iv_to_log[s["ticker"]] = s["iv_pct"]
 
             s["options_flow"] = opt_info["flow_str"]
+            s["flow_conflict"] = bool(opt_info.get("flow_conflict", False))
             s["exp_move_dte_pct"] = opt_info["exp_move_dte_pct"]
             s["exp_move_src"] = opt_info["exp_move_src"]
             s["pc_vol_ratio"] = opt_info["pc_vol_ratio"]
@@ -2038,7 +2073,7 @@ def main() -> None:
             s["vega"] = opt_res["vega"]
             s["edge_check"] = opt_res["edge_check"]
 
-            # Strict liquidity / slippage gate (spread <= 10% spreads, <= 8% outrights, slippage <= 10%)
+            # Hard quote / slippage gate on BOTH legs (spread <= 10%, outright <= 8%, net slip <= 12%)
             severe_quote_markers = ("Bad Quote!", "Below Intrinsic!", "Stub Quote!")
             max_sprd_allowed = (
                 ACTIONABLE_OUTRIGHT_MAX_SPREAD_PCT
@@ -2051,7 +2086,7 @@ def main() -> None:
                 or (s.get("net_spread_slippage_pct") is not None and s["net_spread_slippage_pct"] > ACTIONABLE_MAX_SLIP_PCT)
                 or any(m in s["best_option_play"] for m in severe_quote_markers)
             )
-            if has_severe_quote and s["action_status"] in ("TRIGGERED", "READY_PENDING_BOS"):
+            if has_severe_quote and s["action_status"] != "CAUTION_EARNINGS":
                 s["action_status"] = "CAUTION_QUOTE"
 
             bad_markers = ("Wide Sprd!", "Low OI!", "Sprd N/A", "Bad Quote!", "Below Intrinsic!", "Stub Quote!", "High Slip ")
@@ -2094,7 +2129,16 @@ def main() -> None:
                         net_pl = intrinsic_at_t - s["opt_mid"]
                         s[rr_key] = round(net_pl / s["opt_mid"], 2)
 
-            # Strict WALL_BLOCKED check for both TRIGGERED and READY_PENDING_BOS
+            # Strict OVEREXTENDED check (unconfirmed BOS > 3.0% away)
+            is_overextended = (
+                (not s.get("bos_confirmed_flag"))
+                and s.get("dist_to_bos_pct") is not None
+                and s["dist_to_bos_pct"] > MAX_DIST_TO_BOS_PCT
+            )
+            if is_overextended and s["action_status"] in ("READY_PENDING_BOS", "EARLY"):
+                s["action_status"] = "OVEREXTENDED"
+
+            # Strict WALL_BLOCKED check
             wall_dist_pct = None
             if s["signal"].startswith("BULLISH") and s.get("call_wall") and s["current_price"] > 0:
                 wall_dist_pct = ((s["call_wall"] - s["current_price"]) / s["current_price"]) * 100.0
@@ -2110,13 +2154,18 @@ def main() -> None:
             if s["action_status"] == "READY_PENDING_BOS" and (sr_blocked or dealer_wall_blocked):
                 s["action_status"] = "WALL_BLOCKED"
 
-            # Hard-gate TRIGGERED on S/R & dealer walls, Option R:R to T1, RVOL, ADX chop, and rejection wick
+            # Enforce positive T1 option economics for SWING_15_45 & POS_45_60
+            if bucket_name in ("SWING_15_45", "POS_45_60") and s["action_status"] in ("TRIGGERED", "READY_PENDING_BOS"):
+                if s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < SWING_POS_MIN_OPT_RR_T1:
+                    s["action_status"] = "WATCH_RR"
+
+            # Hard-gate TRIGGERED on walls, R:R to T1, low RVOL (< 0.70), ADX chop, and rejection wick
             if s["action_status"] == "TRIGGERED":
                 if sr_blocked or dealer_wall_blocked:
                     s["action_status"] = "WALL_BLOCKED"
                 elif s.get("opt_rr_to_t1") is not None and s["opt_rr_to_t1"] < ACTIONABLE_MIN_OPT_RR_T1:
                     s["action_status"] = "WATCH_RR"
-                elif s.get("rvol") is not None and s["rvol"] < ACTIONABLE_MIN_RVOL:
+                elif s.get("rvol") is not None and s["rvol"] < LOW_RVOL_HARD_GATE:
                     s["action_status"] = "WAIT_VOL"
                 elif s.get("opt_structure") == "OUTRIGHT" and s.get("adx_14") is not None and s["adx_14"] < ADX_CHOP_THRESHOLD:
                     s["action_status"] = "WAIT_CHOP"
@@ -2138,8 +2187,13 @@ def main() -> None:
             s["quote_status"] = quote_status
             s["market_open"] = market_open
             s["score"] = compute_score(s)
-            if s["action_status"] == "CAUTION_QUOTE":
-                s["score"] = min(s["score"], 45)
+
+            # Score caps for hard-gated quote/slippage & overextended setups
+            if has_severe_quote:
+                s["score"] = min(s["score"], HARD_QUOTE_SCORE_CAP)
+            elif is_overextended:
+                s["score"] = min(s["score"], OVEREXTENDED_SCORE_CAP)
+
             s["scanned_at"] = now_utc
 
             # 48-hour post-signal tracking hygiene
@@ -2186,7 +2240,7 @@ def main() -> None:
         "iv_rank", "rs_vs_spy",
         "stop_loss", "target_1", "t1_prob", "target_2", "t2_prob", "target_3", "t3_prob",
         "rr_ratio", "opt_rr_to_t1", "opt_rr_to_t2",
-        "vol_oi_ratio", "options_flow", "best_option_play", "edge_check", "earnings_info",
+        "vol_oi_ratio", "flow_conflict", "options_flow", "best_option_play", "edge_check", "earnings_info",
         "mkt_trend", "sector_trend", "pct_from_p2", "age_label",
         "iv_pct", "iv_skew", "be_pct", "pop_approx", "oi", "spread_pct",
         "delta", "theta", "vega", "current_price", "current_rsi",
@@ -2220,7 +2274,7 @@ def main() -> None:
         print(f"Found {len(df_out)} unique playable setup(s) across 7-60 DTE ({new_signals_count} new) — sorted by Score:\n")
         print(
             df_out[
-                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "dist_to_bos_pct", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "low_rvol_mode", "hours_since_seen", "is_new"]
+                ["score", "action_status", "dte_bucket", "ticker", "timeframe", "signal", "dist_to_bos_pct", "opt_dte", "pop_approx", "edge_check", "opt_rr_to_t1", "opt_rr_to_t2", "theta_pct_daily", "net_spread_slippage_pct", "flow_conflict", "low_rvol_mode", "hours_since_seen", "is_new"]
             ].head(30).to_string(index=False)
         )
     else:
