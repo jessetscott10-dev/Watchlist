@@ -127,6 +127,10 @@
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 397.2
   },
+  "AVGO_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-23 20:00_2026-12-24 17:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 401.56
+  },
   "AVGO_POS_45_60_1W_BULLISH (LONG)_REGULAR_2026-11-06 00:00_2026-11-27 00:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 404.12
@@ -134,6 +138,10 @@
   "AVGO_SHORT_7_14_1W_BULLISH (LONG)_REGULAR_2026-11-06 00:00_2026-11-27 00:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 404.12
+  },
+  "AVGO_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-23 20:00_2026-12-24 17:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 401.56
   },
   "AVGO_SWING_15_45_1W_BULLISH (LONG)_REGULAR_2026-11-06 00:00_2026-11-27 00:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
@@ -251,6 +259,10 @@
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 161.73
   },
+  "BA_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-24 14:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 161.22
+  },
   "BA_POS_45_60_1W_BULLISH (LONG)_REGULAR_2026-11-20 00:00_2026-12-18 00:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 161.74
@@ -266,6 +278,10 @@
   "BA_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-23 18:00_2026-12-24 14:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 161.73
+  },
+  "BA_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-24 14:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 161.22
   },
   "BA_SWING_15_45_1W_BULLISH (LONG)_REGULAR_2026-11-20 00:00_2026-12-18 00:00": {
     "first_seen_at": "2026-12-28 21:51 UTC",
@@ -570,6 +586,14 @@
   "CRWV_SWING_15_45_30M_BULLISH (LONG)_REGULAR_2026-12-22 18:00_2026-12-23 14:30": {
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 57.77
+  },
+  "CVNA_POS_45_60_30M_BULLISH (LONG)_HIDDEN_CONT_2026-12-29 14:30_2026-12-29 16:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 79.76
+  },
+  "CVNA_SWING_15_45_30M_BULLISH (LONG)_HIDDEN_CONT_2026-12-29 14:30_2026-12-29 16:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 79.76
   },
   "CVX_30M_BEARISH (SHORT)_2026-12-23 17:00_2026-12-24 15:00": {
     "first_seen_at": null,
@@ -1183,9 +1207,17 @@
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 93.86
   },
+  "NOC_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-28 18:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 582.33
+  },
   "NOC_POS_45_60_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 15:00": {
     "first_seen_at": "2026-12-29 16:14 UTC",
     "first_seen_price": 581.93
+  },
+  "NOC_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-28 18:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 582.33
   },
   "NOC_SWING_15_45_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 15:00": {
     "first_seen_at": "2026-12-29 16:14 UTC",
@@ -1343,6 +1375,14 @@
     "first_seen_at": "2026-12-28 21:51 UTC",
     "first_seen_price": 26.72
   },
+  "PLTR_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-24 14:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 208.19
+  },
+  "PLTR_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-24 14:00_2026-12-29 15:00": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 208.19
+  },
   "QQQ_15M_BEARISH (SHORT)_2026-12-24 15:00_2026-12-24 16:00": {
     "first_seen_at": null,
     "first_seen_price": null
@@ -1374,6 +1414,10 @@
   "RBLX_POS_45_60_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
     "first_seen_at": "2026-12-29 16:14 UTC",
     "first_seen_price": 78.41
+  },
+  "RBLX_SHORT_7_14_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
+    "first_seen_at": "2026-12-29 17:14 UTC",
+    "first_seen_price": 78.22
   },
   "RBLX_SWING_15_45_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
     "first_seen_at": "2026-12-29 16:14 UTC",
