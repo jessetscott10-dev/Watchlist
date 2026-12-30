@@ -10,7 +10,7 @@ import yfinance as yf
 # ==============================================================================
 GITHUB_CSV_URL = os.getenv("GITHUB_CSV_URL", "").strip()
 REQUEST_SLEEP_SEC = float(os.getenv("REQUEST_SLEEP_SEC", "0.5"))
-MAX_TICKERS = int(os.getenv("MAX_TICKERS", "150"))
+MAX_TICKERS = int(os.getenv("MAX_TICKERS", "600"))
 OUTPUT_CSV = "top_50_long_term_plays.csv"
 
 FALLBACK_TICKERS = [
@@ -34,6 +34,40 @@ def safe_round(val, digits=2):
         return round(float(val), digits)
     except Exception:
         return None
+
+
+def calc_rsi_14(close_series: pd.Series) -> float | None:
+    if close_series is None or len(close_series) < 20:
+        return None
+    delta = close_series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    rsi = 100 - (100 / (1 + rs))
+    val = rsi.iloc[-1]
+    return safe_round(val, 1)
+
+
+def filter_company_headline(raw_news: list, ticker: str, short_name: str) -> str:
+    if not raw_news:
+        return ""
+    clean_ticker = ticker.upper().replace("-", ".")
+    first_word = ""
+    if short_name:
+        cleaned = short_name.strip().split()[0].strip(",.()").upper()
+        if len(cleaned) >= 3:
+            first_word = cleaned
+
+    for item in raw_news[:8]:
+        title = ((item.get("content") or {}).get("title") or item.get("title") or "").strip()
+        if not title:
+            continue
+        title_up = title.upper()
+        if clean_ticker in title_up or (first_word and first_word in title_up):
+            return title[:120]
+
+    # No company-specific match found; leave blank rather than attaching peer noise
+    return ""
 
 
 def fetch_tickers_from_github(url: str) -> list[str]:
@@ -112,9 +146,16 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         if not price or price <= 0:
             return None
 
-        # Price & Drawdown
+        # Price, 5Y High & Trend Indicators (Zero extra API calls)
         high_5y = float(hist["High"].max()) if not hist.empty else float(info.get("fiftyTwoWeekHigh") or price)
         pct_down_ath = round(((price - high_5y) / high_5y) * 100, 2) if high_5y > 0 else 0.0
+
+        close = hist["Close"].dropna() if (not hist.empty and "Close" in hist.columns) else pd.Series(dtype=float)
+        sma_50 = float(close.rolling(50).mean().iloc[-1]) if len(close) >= 50 else None
+        sma_200 = float(close.rolling(200).mean().iloc[-1]) if len(close) >= 200 else None
+        pct_vs_200dma = safe_round(((price - sma_200) / sma_200) * 100, 2) if (sma_200 and sma_200 > 0) else None
+        sma50_vs_200dma = safe_round(((sma_50 - sma_200) / sma_200) * 100, 2) if (sma_50 and sma_200 and sma_200 > 0) else None
+        rsi_14 = calc_rsi_14(close)
 
         # Core Base Metrics
         volume = info.get("volume") or info.get("regularMarketVolume") or (int(hist["Volume"].iloc[-1]) if not hist.empty else 0)
@@ -122,16 +163,29 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         market_cap = info.get("marketCap") or 0
         trailing_pe = info.get("trailingPE")
         forward_pe = info.get("forwardPE")
+        peg_ratio = info.get("pegRatio")
         fcf = info.get("freeCashflow")
         fcf_yield = round((fcf / market_cap) * 100, 2) if (fcf and market_cap > 0) else None
         op_cash_flow = info.get("operatingCashflow")
         rev_growth = info.get("revenueGrowth")
         eps_growth = info.get("earningsGrowth")
-        target_mean = info.get("targetMeanPrice")
-        upside_pct = round(((target_mean - price) / price) * 100, 2) if target_mean else None
         sector = info.get("sector", "Unknown")
+        short_name = info.get("shortName", "")
 
-        # Fixed Dividend Yield Calculation (prevents Yahoo decimal/pct mixup bug)
+        # Analyst Conviction & Dispersion
+        target_mean = info.get("targetMeanPrice")
+        target_high = info.get("targetHighPrice")
+        target_low = info.get("targetLowPrice")
+        upside_pct = round(((target_mean - price) / price) * 100, 2) if target_mean else None
+        analyst_count = info.get("numberOfAnalystOpinions")
+        rec_mean = info.get("recommendationMean")
+        target_spread_pct = (
+            safe_round(((target_high - target_low) / target_mean) * 100, 1)
+            if (target_high is not None and target_low is not None and target_mean and target_mean > 0)
+            else None
+        )
+
+        # Fixed Dividend Yield Calculation
         div_rate = info.get("dividendRate") or 0.0
         if div_rate > 0 and price > 0:
             div_yield = round((div_rate / price) * 100, 2)
@@ -141,16 +195,15 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             if div_yield > 20:
                 div_yield = 0.0
 
-        # ------------------------------------------------------------------
-        # 10 NEW INSTITUTIONAL QUALITY & BALANCE SHEET REQUIREMENTS
-        # ------------------------------------------------------------------
-        roe = info.get("returnOnEquity")            # decimal
-        roa = info.get("returnOnAssets")            # decimal
-        op_margin = info.get("operatingMargins")    # decimal
-        gross_margin = info.get("grossMargins")     # decimal
-        ev_ebitda = info.get("enterpriseToEbitda")  # ratio
-        debt_to_eq = info.get("debtToEquity")       # percentage (e.g. 85.0 = 85%)
-        current_ratio = info.get("currentRatio")    # ratio
+        # 10 Institutional Quality & Balance Sheet Metrics + Quick Ratio
+        roe = info.get("returnOnEquity")
+        roa = info.get("returnOnAssets")
+        op_margin = info.get("operatingMargins")
+        gross_margin = info.get("grossMargins")
+        ev_ebitda = info.get("enterpriseToEbitda")
+        debt_to_eq = info.get("debtToEquity")
+        current_ratio = info.get("currentRatio")
+        quick_ratio = info.get("quickRatio")
         net_income = info.get("netIncomeToCommon")
         fcf_conv = (fcf / net_income) if (fcf is not None and net_income and net_income > 0) else None
 
@@ -163,70 +216,122 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             else None
         )
 
-        payout_ratio = info.get("payoutRatio")      # decimal
+        payout_ratio = info.get("payoutRatio")
         beta = info.get("beta")
 
-        raw_news = tk.news or []
-        latest_headline = ""
-        if raw_news:
-            latest_headline = (raw_news[0].get("content") or {}).get("title") or raw_news[0].get("title", "")
+        # Filtered Company-Specific News Headline
+        latest_headline = filter_company_headline(tk.news or [], ticker, short_name)
+
+        # Data Completeness Count (out of 20 core fields)
+        core_fields = [
+            trailing_pe, forward_pe, ev_ebitda, fcf, op_cash_flow, rev_growth, eps_growth,
+            target_mean, analyst_count, roe, roa, op_margin, gross_margin, debt_to_eq,
+            current_ratio, quick_ratio, net_debt_ebitda, beta, sma_200, rsi_14
+        ]
+        data_fields_ok = sum(1 for v in core_fields if v is not None and not pd.isna(v))
 
         # ------------------------------------------------------------------
-        # SCORING (0-100 baseline + bonuses/penalties) FOR 2Y / 5Y / 10Y
+        # BASE SCORING (Split Business Quality vs. Valuation / Entry Timing)
         # ------------------------------------------------------------------
+        quality_score = 50.0
         score_2y, score_5y, score_10y = 50.0, 50.0, 50.0
         reasons = []
         inst_checks_passed = 0
+        flags = []
 
-        # Original Core Valuation / Growth / Yield
-        if forward_pe and 0 < forward_pe < 22:
+        # Cyclical Guard Flag
+        rev_growth_pct = rev_growth * 100 if rev_growth is not None else None
+        eps_growth_pct = eps_growth * 100 if eps_growth is not None else None
+        is_cyclical_peak_risk = (
+            (forward_pe is not None and 0 < forward_pe < 6.0 and fcf_conv is not None and fcf_conv < 0.70)
+            or (rev_growth_pct is not None and rev_growth_pct > 100 and fcf_conv is not None and fcf_conv < 0.70)
+        )
+        if is_cyclical_peak_risk:
+            flags.append("CYCLICAL_PEAK_RISK")
+
+        # Forward P/E (Cap bonus if suspiciously cheap < 6x)
+        if forward_pe and 6.0 <= forward_pe < 22:
             score_2y += 10
             score_5y += 8
             reasons.append(f"Fwd P/E {forward_pe:.1f}x")
+        elif forward_pe and 0 < forward_pe < 6.0:
+            score_2y += 4
+            score_5y += 2
+            reasons.append(f"Low Fwd P/E {forward_pe:.1f}x (capped)")
         elif forward_pe and forward_pe > 40:
             score_2y -= 10
             score_5y -= 5
 
-        if trailing_pe and forward_pe and forward_pe < trailing_pe * 0.85:
+        if trailing_pe and forward_pe and forward_pe < trailing_pe * 0.85 and not is_cyclical_peak_risk:
             score_2y += 6
             reasons.append("Fwd EPS expanding")
 
-        if upside_pct is not None:
+        # Analyst Target Upside + Dispersion Guard
+        if target_spread_pct is not None and target_spread_pct > 60:
+            flags.append("HIGH_DISPERSION")
+
+        if upside_pct is not None and (analyst_count is None or analyst_count >= 5):
             if upside_pct >= 20:
-                score_2y += 12
-                score_5y += 6
-                reasons.append(f"{upside_pct:.1f}% upside")
+                bonus = 12 if "HIGH_DISPERSION" not in flags else 6
+                score_2y += bonus
+                score_5y += bonus / 2
+                reasons.append(f"{upside_pct:.1f}% upside ({analyst_count or '?'} analysts)")
             elif upside_pct >= 10:
                 score_2y += 6
             elif upside_pct < -5:
                 score_2y -= 8
 
+        # FCF Yield
         if fcf_yield is not None:
             if fcf_yield >= 5.0:
                 score_5y += 12
                 score_10y += 14
+                quality_score += 8
                 reasons.append(f"FCF yld {fcf_yield:.1f}%")
             elif fcf_yield >= 2.5:
                 score_5y += 6
                 score_10y += 8
+                quality_score += 4
             elif fcf_yield < 0:
                 score_5y -= 12
                 score_10y -= 12
+                quality_score -= 10
 
-        if rev_growth and rev_growth >= 0.12:
-            score_5y += 10
-            score_10y += 12
-            reasons.append(f"Rev +{rev_growth*100:.1f}%")
-        if eps_growth and eps_growth >= 0.15:
-            score_2y += 8
-            score_5y += 8
+        # Growth (Capped to prevent hyper-cyclical spikes from dominating)
+        if rev_growth_pct is not None:
+            capped_rev = min(rev_growth_pct, 50.0)
+            if capped_rev >= 12.0:
+                score_5y += 10
+                score_10y += 12
+                reasons.append(f"Rev +{rev_growth_pct:.1f}%")
+        if eps_growth_pct is not None:
+            capped_eps = min(eps_growth_pct, 100.0)
+            if capped_eps >= 15.0 and not is_cyclical_peak_risk:
+                score_2y += 8
+                score_5y += 8
 
-        if -50 <= pct_down_ath <= -20:
+        # PEG Sanity Check
+        if peg_ratio is not None and 0 < peg_ratio <= 1.5:
+            score_2y += 4
+            score_5y += 4
+        elif peg_ratio is not None and peg_ratio > 3.0:
+            score_2y -= 4
+
+        # Drawdown + Falling-Knife Trend Check
+        if pct_vs_200dma is not None and pct_vs_200dma < -15.0:
+            flags.append("FALLING_KNIFE")
+            score_2y -= 8
+        elif pct_down_ath <= -20 and pct_down_ath >= -50 and (pct_vs_200dma is None or pct_vs_200dma >= -10.0):
+            flags.append("VALUE_BASE")
             score_2y += 6
             score_5y += 8
             reasons.append(f"{abs(pct_down_ath):.1f}% off 5Y high")
         elif pct_down_ath < -65:
             score_2y -= 6
+
+        if rsi_14 is not None and rsi_14 >= 72:
+            flags.append("OVERBOUGHT_RSI")
+            score_2y -= 4
 
         if div_yield >= 2.0:
             score_5y += 4
@@ -238,38 +343,46 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             if roe >= 0.15:
                 score_5y += 6
                 score_10y += 8
+                quality_score += 8
                 inst_checks_passed += 1
                 reasons.append(f"ROE {roe*100:.1f}%")
             elif roe < 0.05:
                 score_5y -= 6
                 score_10y -= 6
+                quality_score -= 6
 
         # 2. ROA
         if roa is not None:
             if roa >= 0.07:
                 score_5y += 4
                 score_10y += 5
+                quality_score += 6
                 inst_checks_passed += 1
             elif roa < 0:
                 score_5y -= 5
+                quality_score -= 5
 
         # 3. Operating Margin
         if op_margin is not None:
             if op_margin >= 0.18:
                 score_5y += 6
                 score_10y += 8
+                quality_score += 8
                 inst_checks_passed += 1
                 reasons.append(f"OpMgn {op_margin*100:.1f}%")
             elif op_margin < 0.05:
                 score_5y -= 6
+                quality_score -= 6
 
         # 4. Gross Margin
         if gross_margin is not None:
             if gross_margin >= 0.40:
                 score_10y += 6
+                quality_score += 5
                 inst_checks_passed += 1
             elif gross_margin < 0.15:
                 score_10y -= 4
+                quality_score -= 4
 
         # 5. EV/EBITDA
         if ev_ebitda is not None and ev_ebitda > 0:
@@ -287,44 +400,57 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             if debt_to_eq < 80:
                 score_5y += 5
                 score_10y += 6
+                quality_score += 6
                 inst_checks_passed += 1
             elif debt_to_eq > 200:
                 score_5y -= 6
                 score_10y -= 8
+                quality_score -= 6
 
-        # 7. Current Ratio
+        # 7. Current Ratio & Quick Ratio Check
         if current_ratio is not None:
             if current_ratio >= 1.5:
                 score_2y += 4
                 score_5y += 4
+                quality_score += 4
                 inst_checks_passed += 1
             elif current_ratio < 1.0:
                 score_2y -= 6
                 score_5y -= 4
+                quality_score -= 4
 
-        # 8. FCF Conversion (FCF / Net Income)
+        if quick_ratio is not None and quick_ratio < 0.8:
+            score_2y -= 3
+            quality_score -= 3
+
+        # 8. FCF Conversion
         if fcf_conv is not None:
             if fcf_conv >= 0.85:
                 score_5y += 6
                 score_10y += 8
+                quality_score += 8
                 inst_checks_passed += 1
                 reasons.append(f"FCF Conv {fcf_conv:.2f}x")
             elif fcf_conv < 0.50:
                 score_5y -= 5
+                quality_score -= 5
 
         # 9. Net Debt / EBITDA
         if net_debt_ebitda is not None:
             if net_debt_ebitda < 2.0:
                 score_5y += 6
                 score_10y += 6
+                quality_score += 6
                 inst_checks_passed += 1
             elif net_debt_ebitda > 4.0:
                 score_5y -= 8
                 score_10y -= 8
+                quality_score -= 8
 
-        # 10. Dividend Sustainability & Beta Risk Filter
+        # 10. Dividend Sustainability & Beta Risk
         if beta is not None and beta <= 1.2:
             score_10y += 4
+            quality_score += 3
         elif beta is not None and beta > 1.7:
             score_2y -= 4
             score_10y -= 4
@@ -332,12 +458,13 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         if div_rate > 0 and payout_ratio is not None:
             if payout_ratio <= 0.65:
                 score_10y += 4
+                quality_score += 3
                 inst_checks_passed += 1
             elif payout_ratio > 0.90:
                 score_5y -= 5
                 score_10y -= 6
+                quality_score -= 5
         elif div_rate == 0 and (fcf_conv is not None and fcf_conv >= 0.85):
-            # Non-dividend compounders pass if reinvesting cash cleanly
             inst_checks_passed += 1
 
         # Liquidity guard
@@ -345,9 +472,7 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             score_2y -= 15
             score_5y -= 10
 
-        horizons = {"2Y": score_2y, "5Y": score_5y, "10Y": score_10y}
-        best_horizon = max(horizons, key=horizons.get)
-        composite = round((score_2y + score_5y + score_10y) / 3, 2)
+        entry_flag = " | ".join(flags) if flags else "NORMAL"
         why = "; ".join(reasons) if reasons else "Balanced institutional profile"
 
         return {
@@ -357,6 +482,7 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             "Volume": int(volume),
             "Trailing_PE": safe_round(trailing_pe),
             "Forward_PE": safe_round(forward_pe),
+            "PEG_Ratio": safe_round(peg_ratio),
             "EV_EBITDA": safe_round(ev_ebitda),
             "Free_Cash_Flow_B": safe_round(fcf / 1e9) if fcf else None,
             "Op_Cash_Flow_B": safe_round(op_cash_flow / 1e9) if op_cash_flow else None,
@@ -369,29 +495,83 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             "Debt_to_Equity_Pct": safe_round(debt_to_eq, 1),
             "Net_Debt_EBITDA": safe_round(net_debt_ebitda),
             "Current_Ratio": safe_round(current_ratio),
+            "Quick_Ratio": safe_round(quick_ratio),
             "Payout_Ratio_Pct": safe_round(payout_ratio * 100, 1) if payout_ratio is not None else None,
             "Beta": safe_round(beta),
-            "Rev_Growth_Pct": safe_round(rev_growth * 100, 1) if rev_growth is not None else None,
-            "EPS_Growth_Pct": safe_round(eps_growth * 100, 1) if eps_growth is not None else None,
+            "Pct_vs_200DMA": pct_vs_200dma,
+            "SMA50_vs_200DMA_Pct": sma50_vs_200dma,
+            "RSI_14": rsi_14,
+            "Rev_Growth_Pct": safe_round(rev_growth_pct, 1),
+            "EPS_Growth_Pct": safe_round(eps_growth_pct, 1),
             "Analyst_Target": safe_round(target_mean),
             "Upside_Pct": upside_pct,
+            "Analyst_Count": int(analyst_count) if analyst_count is not None else None,
+            "Rec_Mean": safe_round(rec_mean),
+            "Target_Spread_Pct": target_spread_pct,
             "High_5Y": safe_round(high_5y),
             "Pct_Down_ATH": pct_down_ath,
             "Dividend_Rate": safe_round(div_rate),
             "Dividend_Yield_Pct": div_yield,
             "Inst_Checks_Passed": f"{inst_checks_passed}/10",
+            "Data_Fields_OK": f"{data_fields_ok}/20",
+            "Business_Quality": safe_round(quality_score, 1),
+            "Entry_Flag": entry_flag,
             "Score_2Y": safe_round(score_2y, 1),
             "Score_5Y": safe_round(score_5y, 1),
             "Score_10Y": safe_round(score_10y, 1),
-            "Composite_Score": composite,
-            "Best_Horizon": best_horizon,
+            "Composite_Score": 0.0,  # Finalized after sector-relative adjustment
+            "Best_Horizon": "5Y",
             "Why": why,
-            "Latest_News": latest_headline[:120],
+            "Latest_News": latest_headline,
             "Macro_Context": macro_news[:180],
         }
     except Exception as e:
         print(f"[ERROR] {ticker}: {e}")
         return None
+
+
+def apply_sector_relative_adjustments(df: pd.DataFrame) -> pd.DataFrame:
+    """Scores Forward P/E and EV/EBITDA relative to each sector's median."""
+    if df.empty:
+        return df
+
+    sec_pe = df.groupby("Sector")["Forward_PE"].transform("median")
+    sec_ev = df.groupby("Sector")["EV_EBITDA"].transform("median")
+
+    df["Sector_Med_Fwd_PE"] = sec_pe.round(2)
+    df["Sector_Med_EV_EBITDA"] = sec_ev.round(2)
+
+    pe_adj = []
+    ev_adj = []
+    for _, row in df.iterrows():
+        adj_p = 0.0
+        if pd.notna(row["Forward_PE"]) and pd.notna(row["Sector_Med_Fwd_PE"]) and row["Sector_Med_Fwd_PE"] > 0:
+            if row["Forward_PE"] <= row["Sector_Med_Fwd_PE"] * 0.85:
+                adj_p = 5.0
+            elif row["Forward_PE"] >= row["Sector_Med_Fwd_PE"] * 1.25:
+                adj_p = -4.0
+
+        adj_e = 0.0
+        if pd.notna(row["EV_EBITDA"]) and pd.notna(row["Sector_Med_EV_EBITDA"]) and row["Sector_Med_EV_EBITDA"] > 0:
+            if row["EV_EBITDA"] <= row["Sector_Med_EV_EBITDA"] * 0.85:
+                adj_e = 5.0
+            elif row["EV_EBITDA"] >= row["Sector_Med_EV_EBITDA"] * 1.25:
+                adj_e = -4.0
+
+        pe_adj.append(adj_p)
+        ev_adj.append(adj_e)
+
+    df["Score_2Y"] = (df["Score_2Y"] + pd.Series(pe_adj) + pd.Series(ev_adj)).round(1)
+    df["Score_5Y"] = (df["Score_5Y"] + pd.Series(pe_adj) + pd.Series(ev_adj)).round(1)
+    df["Score_10Y"] = (df["Score_10Y"] + pd.Series(pe_adj) * 0.5 + pd.Series(ev_adj) * 0.5).round(1)
+
+    df["Composite_Score"] = ((df["Score_2Y"] + df["Score_5Y"] + df["Score_10Y"]) / 3).round(2)
+    df["Best_Horizon"] = df[["Score_2Y", "Score_5Y", "Score_10Y"]].idxmax(axis=1).map({
+        "Score_2Y": "2Y",
+        "Score_5Y": "5Y",
+        "Score_10Y": "10Y",
+    })
+    return df
 
 
 def main():
@@ -414,7 +594,9 @@ def main():
         pd.DataFrame([{"Ticker": "ERROR", "Why": "No data returned from yfinance"}]).to_csv(OUTPUT_CSV, index=False)
         return
 
-    df = pd.DataFrame(results).sort_values("Composite_Score", ascending=False).reset_index(drop=True)
+    df = pd.DataFrame(results)
+    df = apply_sector_relative_adjustments(df)
+    df = df.sort_values("Composite_Score", ascending=False).reset_index(drop=True)
     df.head(50).to_csv(OUTPUT_CSV, index=False)
     print(f"[DONE] Wrote {min(len(df), 50)} rows to {OUTPUT_CSV}")
 
