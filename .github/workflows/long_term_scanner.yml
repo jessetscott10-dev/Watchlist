@@ -6,7 +6,7 @@ on:
       max_tickers:
         description: "Max tickers to scan"
         required: false
-        default: "150"
+        default: "600"
 
 jobs:
   run-scanner:
@@ -29,11 +29,17 @@ jobs:
 
       - name: Run Long-Term Scanner
         env:
-          MAX_TICKERS: ${{ github.event.inputs.max_tickers || '150' }}
+          MAX_TICKERS: ${{ github.event.inputs.max_tickers || '600' }}
         run: python long_term_scanner.py
 
-      - name: Upload Top 50 CSV
+      - name: Run Top 20 Big Player Buying (Last 30 Days Form 4)
+        run: python big_player_buying.py
+
+      - name: Upload Scanner CSV Artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: top-50-long-term-plays
-          path: top_50_long_term_plays.csv
+          name: long-term-scanner-reports
+          path: |
+            top_50_long_term_plays.csv
+            top_20_big_player_buys.csv
