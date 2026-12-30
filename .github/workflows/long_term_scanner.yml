@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       max_tickers:
-        description: "Max tickers to scan"
+        description: "Max tickers to scan (600 covers all SPY/QQQ/DIA A-Z)"
         required: false
         default: "600"
 
@@ -31,9 +31,6 @@ jobs:
         env:
           MAX_TICKERS: ${{ github.event.inputs.max_tickers || '600' }}
         run: python long_term_scanner.py
-
-      - name: Run Top 20 Big Player Buying (Last 30 Days Form 4)
-        run: python big_player_buying.py
 
       - name: Upload Scanner CSV Artifacts
         if: always()
