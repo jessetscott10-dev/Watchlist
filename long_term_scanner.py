@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from io import StringIO
 import requests
@@ -11,7 +12,17 @@ import yfinance as yf
 GITHUB_CSV_URL = os.getenv("GITHUB_CSV_URL", "").strip()
 REQUEST_SLEEP_SEC = float(os.getenv("REQUEST_SLEEP_SEC", "0.5"))
 MAX_TICKERS = int(os.getenv("MAX_TICKERS", "600"))
-OUTPUT_CSV = "top_50_long_term_plays.csv"
+
+OUTPUT_TOP50_CSV = "top_50_long_term_plays.csv"
+OUTPUT_BIG_BUYS_CSV = "top_20_big_player_buys.csv"
+
+# Last 30 days (fd=30), open-market Purchases only (xp=1), >= $100K per filing (vl=100)
+OPENINSIDER_URL = (
+    "http://openinsider.com/screener?"
+    "s=&o=&pl=&ph=&ll=&lh=&fd=30&fdr=&td=0&tdr=&fdlyl=&fdlyh=&daysago="
+    "&xp=1&vl=100&vh=&ocl=&och=&sic1=-1&sicl=100&sich=9999&grp=0"
+    "&nfl=&nfh=&nil=&nih=&nol=&noh=&v2l=&v2h=&oc2l=&oc2h=&sortcol=7&cnt=1000&page=1"
+)
 
 FALLBACK_TICKERS = [
     "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "BRK-B", "AVGO", "LLY", "JPM",
@@ -36,6 +47,16 @@ def safe_round(val, digits=2):
         return None
 
 
+def parse_money(val) -> float:
+    if pd.isna(val):
+        return 0.0
+    s = re.sub(r"[^0-9.\-]", "", str(val))
+    try:
+        return abs(float(s))
+    except ValueError:
+        return 0.0
+
+
 def calc_rsi_14(close_series: pd.Series) -> float | None:
     if close_series is None or len(close_series) < 20:
         return None
@@ -44,8 +65,7 @@ def calc_rsi_14(close_series: pd.Series) -> float | None:
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
     rs = gain / loss.replace(0, pd.NA)
     rsi = 100 - (100 / (1 + rs))
-    val = rsi.iloc[-1]
-    return safe_round(val, 1)
+    return safe_round(rsi.iloc[-1], 1)
 
 
 def filter_company_headline(raw_news: list, ticker: str, short_name: str) -> str:
@@ -66,10 +86,87 @@ def filter_company_headline(raw_news: list, ticker: str, short_name: str) -> str
         if clean_ticker in title_up or (first_word and first_word in title_up):
             return title[:120]
 
-    # No company-specific match found; leave blank rather than attaching peer noise
     return ""
 
 
+# ==============================================================================
+# 1. TOP 20 BIG PLAYER / SEC FORM 4 BUYING (LAST 30 DAYS)
+# ==============================================================================
+def fetch_form4_buys() -> tuple[pd.DataFrame, dict]:
+    """
+    Returns (top_20_df, buy_lookup_dict_in_millions_by_ticker).
+    """
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+        resp = requests.get(OPENINSIDER_URL, headers=headers, timeout=25)
+        resp.raise_for_status()
+
+        tables = pd.read_html(StringIO(resp.text))
+        df = next((t for t in tables if any("Ticker" in str(c) for c in t.columns)), None)
+        if df is None or df.empty:
+            raise ValueError("Could not locate Form 4 table on OpenInsider response.")
+
+        df.columns = [str(c).replace("\xa0", " ").strip() for c in df.columns]
+
+        ticker_col = next(c for c in df.columns if "Ticker" in c)
+        company_col = next((c for c in df.columns if "Company" in c), None)
+        insider_col = next((c for c in df.columns if "Insider" in c), None)
+        title_col = next((c for c in df.columns if "Title" in c), None)
+        value_col = next(c for c in df.columns if "Value" in c)
+        filing_col = next((c for c in df.columns if "Filing Date" in c), None)
+
+        work = pd.DataFrame()
+        work["Ticker"] = df[ticker_col].astype(str).str.strip().str.upper().str.replace(".", "-", regex=False)
+        work["Company"] = df[company_col].astype(str).str.strip() if company_col else ""
+        work["Insider"] = df[insider_col].astype(str).str.strip() if insider_col else ""
+        work["Title"] = df[title_col].astype(str).str.strip() if title_col else ""
+        work["Value_USD"] = df[value_col].apply(parse_money)
+        work["Filing_Date"] = df[filing_col].astype(str).str.strip() if filing_col else ""
+
+        work = work[(work["Ticker"] != "") & (work["Ticker"] != "NAN") & (work["Value_USD"] > 0)]
+
+        all_grouped = (
+            work.groupby("Ticker", as_index=False)
+            .agg(
+                Company=("Company", "first"),
+                Total_Bought_USD=("Value_USD", "sum"),
+                Buy_Filings_Count=("Value_USD", "count"),
+                Unique_Buyers=("Insider", "nunique"),
+                Largest_Single_Buy_USD=("Value_USD", "max"),
+                Most_Recent_Filing=("Filing_Date", "max"),
+                Sample_Titles=("Title", lambda s: "; ".join(sorted(set(x for x in s if x))[:3])),
+            )
+            .sort_values("Total_Bought_USD", ascending=False)
+            .reset_index(drop=True)
+        )
+
+        all_grouped["Total_Bought_M"] = (all_grouped["Total_Bought_USD"] / 1e6).round(2)
+        all_grouped["Largest_Buy_M"] = (all_grouped["Largest_Single_Buy_USD"] / 1e6).round(2)
+
+        buy_lookup = dict(zip(all_grouped["Ticker"], all_grouped["Total_Bought_M"]))
+
+        cols = [
+            "Ticker",
+            "Company",
+            "Total_Bought_M",
+            "Buy_Filings_Count",
+            "Unique_Buyers",
+            "Largest_Buy_M",
+            "Most_Recent_Filing",
+            "Sample_Titles",
+        ]
+        top20 = all_grouped[cols].head(20).reset_index(drop=True)
+        print(f"[INFO] Loaded Form 4 30D buys ({len(all_grouped)} unique tickers; top 20 saved).")
+        return top20, buy_lookup
+    except Exception as e:
+        print(f"[WARN] Form 4 pull failed: {e}")
+        err_df = pd.DataFrame([{"Ticker": "ERROR", "Company": str(e)}])
+        return err_df, {}
+
+
+# ==============================================================================
+# 2. TICKER UNIVERSE (GITHUB CSV OR SPY / QQQ / DIA)
+# ==============================================================================
 def fetch_tickers_from_github(url: str) -> list[str]:
     if not url or "YOUR_USER" in url:
         return []
@@ -121,6 +218,9 @@ def fetch_index_constituents() -> list[str]:
     return sorted(tickers)
 
 
+# ==============================================================================
+# 3. MACRO CONTEXT & SINGLE-TICKER ANALYSIS
+# ==============================================================================
 def fetch_macro_news_summary() -> str:
     headlines = []
     for sym in ["SPY", "^TNX", "^VIX"]:
@@ -134,7 +234,7 @@ def fetch_macro_news_summary() -> str:
     return " | ".join(headlines[:6]) if headlines else "Unavailable"
 
 
-def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
+def analyze_ticker(ticker: str, macro_news: str, form4_lookup: dict) -> dict | None:
     try:
         tk = yf.Ticker(ticker)
         info = tk.info or {}
@@ -219,6 +319,9 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         payout_ratio = info.get("payoutRatio")
         beta = info.get("beta")
 
+        # Form 4 30-day buying cross-reference
+        form4_buy_m = form4_lookup.get(ticker, 0.0)
+
         # Filtered Company-Specific News Headline
         latest_headline = filter_company_headline(tk.news or [], ticker, short_name)
 
@@ -239,7 +342,12 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         inst_checks_passed = 0
         flags = []
 
-        # Cyclical Guard Flag
+        if form4_buy_m >= 1.0:
+            flags.append("INSIDER_BUY_30D")
+            score_2y += 4
+            score_5y += 4
+            reasons.append(f"Form 4 buys ${form4_buy_m:.1f}M (30d)")
+
         rev_growth_pct = rev_growth * 100 if rev_growth is not None else None
         eps_growth_pct = eps_growth * 100 if eps_growth is not None else None
         is_cyclical_peak_risk = (
@@ -249,7 +357,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         if is_cyclical_peak_risk:
             flags.append("CYCLICAL_PEAK_RISK")
 
-        # Forward P/E (Cap bonus if suspiciously cheap < 6x)
         if forward_pe and 6.0 <= forward_pe < 22:
             score_2y += 10
             score_5y += 8
@@ -266,7 +373,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             score_2y += 6
             reasons.append("Fwd EPS expanding")
 
-        # Analyst Target Upside + Dispersion Guard
         if target_spread_pct is not None and target_spread_pct > 60:
             flags.append("HIGH_DISPERSION")
 
@@ -281,7 +387,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             elif upside_pct < -5:
                 score_2y -= 8
 
-        # FCF Yield
         if fcf_yield is not None:
             if fcf_yield >= 5.0:
                 score_5y += 12
@@ -297,7 +402,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
                 score_10y -= 12
                 quality_score -= 10
 
-        # Growth (Capped to prevent hyper-cyclical spikes from dominating)
         if rev_growth_pct is not None:
             capped_rev = min(rev_growth_pct, 50.0)
             if capped_rev >= 12.0:
@@ -310,18 +414,16 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
                 score_2y += 8
                 score_5y += 8
 
-        # PEG Sanity Check
         if peg_ratio is not None and 0 < peg_ratio <= 1.5:
             score_2y += 4
             score_5y += 4
         elif peg_ratio is not None and peg_ratio > 3.0:
             score_2y -= 4
 
-        # Drawdown + Falling-Knife Trend Check
         if pct_vs_200dma is not None and pct_vs_200dma < -15.0:
             flags.append("FALLING_KNIFE")
             score_2y -= 8
-        elif pct_down_ath <= -20 and pct_down_ath >= -50 and (pct_vs_200dma is None or pct_vs_200dma >= -10.0):
+        elif -50 <= pct_down_ath <= -20 and (pct_vs_200dma is None or pct_vs_200dma >= -10.0):
             flags.append("VALUE_BASE")
             score_2y += 6
             score_5y += 8
@@ -467,7 +569,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
         elif div_rate == 0 and (fcf_conv is not None and fcf_conv >= 0.85):
             inst_checks_passed += 1
 
-        # Liquidity guard
         if avg_volume < 200_000:
             score_2y -= 15
             score_5y -= 10
@@ -512,6 +613,7 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             "Pct_Down_ATH": pct_down_ath,
             "Dividend_Rate": safe_round(div_rate),
             "Dividend_Yield_Pct": div_yield,
+            "Form4_Buy_30D_M": form4_buy_m,
             "Inst_Checks_Passed": f"{inst_checks_passed}/10",
             "Data_Fields_OK": f"{data_fields_ok}/20",
             "Business_Quality": safe_round(quality_score, 1),
@@ -519,7 +621,7 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
             "Score_2Y": safe_round(score_2y, 1),
             "Score_5Y": safe_round(score_5y, 1),
             "Score_10Y": safe_round(score_10y, 1),
-            "Composite_Score": 0.0,  # Finalized after sector-relative adjustment
+            "Composite_Score": 0.0,
             "Best_Horizon": "5Y",
             "Why": why,
             "Latest_News": latest_headline,
@@ -531,7 +633,6 @@ def analyze_ticker(ticker: str, macro_news: str) -> dict | None:
 
 
 def apply_sector_relative_adjustments(df: pd.DataFrame) -> pd.DataFrame:
-    """Scores Forward P/E and EV/EBITDA relative to each sector's median."""
     if df.empty:
         return df
 
@@ -541,8 +642,7 @@ def apply_sector_relative_adjustments(df: pd.DataFrame) -> pd.DataFrame:
     df["Sector_Med_Fwd_PE"] = sec_pe.round(2)
     df["Sector_Med_EV_EBITDA"] = sec_ev.round(2)
 
-    pe_adj = []
-    ev_adj = []
+    pe_adj, ev_adj = [], []
     for _, row in df.iterrows():
         adj_p = 0.0
         if pd.notna(row["Forward_PE"]) and pd.notna(row["Sector_Med_Fwd_PE"]) and row["Sector_Med_Fwd_PE"] > 0:
@@ -575,6 +675,12 @@ def apply_sector_relative_adjustments(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
+    # 1. Pull last 30 days Form 4 open-market purchases & save Top 20 CSV
+    top20_buys, form4_lookup = fetch_form4_buys()
+    top20_buys.to_csv(OUTPUT_BIG_BUYS_CSV, index=False)
+    print(f"[DONE] Wrote {len(top20_buys)} rows to {OUTPUT_BIG_BUYS_CSV}")
+
+    # 2. Load ticker universe & run long-term scanner
     tickers = fetch_tickers_from_github(GITHUB_CSV_URL) or fetch_index_constituents()
     if MAX_TICKERS and len(tickers) > MAX_TICKERS:
         tickers = tickers[:MAX_TICKERS]
@@ -583,7 +689,7 @@ def main():
     results = []
 
     for idx, t in enumerate(tickers, 1):
-        row = analyze_ticker(t, macro_news)
+        row = analyze_ticker(t, macro_news, form4_lookup)
         if row:
             results.append(row)
         if idx % 20 == 0 or idx == len(tickers):
@@ -591,14 +697,14 @@ def main():
         time.sleep(REQUEST_SLEEP_SEC)
 
     if not results:
-        pd.DataFrame([{"Ticker": "ERROR", "Why": "No data returned from yfinance"}]).to_csv(OUTPUT_CSV, index=False)
+        pd.DataFrame([{"Ticker": "ERROR", "Why": "No data returned from yfinance"}]).to_csv(OUTPUT_TOP50_CSV, index=False)
         return
 
     df = pd.DataFrame(results)
     df = apply_sector_relative_adjustments(df)
     df = df.sort_values("Composite_Score", ascending=False).reset_index(drop=True)
-    df.head(50).to_csv(OUTPUT_CSV, index=False)
-    print(f"[DONE] Wrote {min(len(df), 50)} rows to {OUTPUT_CSV}")
+    df.head(50).to_csv(OUTPUT_TOP50_CSV, index=False)
+    print(f"[DONE] Wrote {min(len(df), 50)} rows to {OUTPUT_TOP50_CSV}")
 
 
 if __name__ == "__main__":
