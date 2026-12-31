@@ -743,6 +743,10 @@
     "first_seen_at": "2026-12-28 15:11 UTC",
     "first_seen_price": 211.41
   },
+  "CVX_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-29 20:00_2026-12-31 14:00": {
+    "first_seen_at": "2026-12-31 17:30 UTC",
+    "first_seen_price": 214.0
+  },
   "CVX_POS_45_60_30M_BEARISH (SHORT)_REGULAR_2026-12-29 17:30_2026-12-29 20:30": {
     "first_seen_at": "2026-12-30 15:23 UTC",
     "first_seen_price": 213.84
@@ -758,6 +762,10 @@
   "CVX_SHORT_7_14_30M_BULLISH (LONG)_HIDDEN_CONT_2026-12-30 14:30_2026-12-30 20:30": {
     "first_seen_at": "2026-12-31 15:07 UTC",
     "first_seen_price": 214.94
+  },
+  "CVX_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-29 20:00_2026-12-31 14:00": {
+    "first_seen_at": "2026-12-31 17:30 UTC",
+    "first_seen_price": 214.0
   },
   "CVX_SWING_15_45_30M_BEARISH (SHORT)_REGULAR_2026-12-29 17:30_2026-12-29 20:30": {
     "first_seen_at": "2026-12-30 15:12 UTC",
@@ -1867,9 +1875,17 @@
     "first_seen_at": "2026-12-31 14:46 UTC",
     "first_seen_price": 78.79
   },
+  "RBLX_POS_45_60_1H_BEARISH (SHORT)_REGULAR_2026-12-30 14:00_2026-12-31 15:00": {
+    "first_seen_at": "2026-12-31 17:30 UTC",
+    "first_seen_price": 77.59
+  },
   "RBLX_POS_45_60_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
     "first_seen_at": "2026-12-29 16:14 UTC",
     "first_seen_price": 78.41
+  },
+  "RBLX_SHORT_7_14_1H_BEARISH (SHORT)_REGULAR_2026-12-30 14:00_2026-12-31 15:00": {
+    "first_seen_at": "2026-12-31 17:30 UTC",
+    "first_seen_price": 77.59
   },
   "RBLX_SHORT_7_14_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
     "first_seen_at": "2026-12-29 17:14 UTC",
@@ -1878,6 +1894,10 @@
   "RBLX_SWING_15_45_1D_BEARISH (SHORT)_REGULAR_2026-12-21 00:00_2026-12-29 00:00": {
     "first_seen_at": "2026-12-31 14:46 UTC",
     "first_seen_price": 78.79
+  },
+  "RBLX_SWING_15_45_1H_BEARISH (SHORT)_REGULAR_2026-12-30 14:00_2026-12-31 15:00": {
+    "first_seen_at": "2026-12-31 17:30 UTC",
+    "first_seen_price": 77.59
   },
   "RBLX_SWING_15_45_30M_BEARISH (SHORT)_REGULAR_2026-12-28 18:30_2026-12-29 14:30": {
     "first_seen_at": "2026-12-29 16:14 UTC",
