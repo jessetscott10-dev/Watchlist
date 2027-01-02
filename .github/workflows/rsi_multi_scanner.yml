@@ -23,11 +23,12 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install pandas yfinance
+        run: pip install pandas yfinance requests
 
       - name: Run multi-timeframe RSI scanner
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          UW_API_KEY: ${{ secrets.UW_API_KEY }}
         run: python rsi_multi_scanner.py
 
       - name: Upload CSV artifact
