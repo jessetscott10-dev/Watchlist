@@ -275,7 +275,6 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
     if ticker in _uw_cache:
         return _uw_cache[ticker]
 
-    # Attach flow alerts cached once per scan
     if ticker in _uw_alerts_by_ticker:
         al = _uw_alerts_by_ticker[ticker]
         empty["uw_alert_count"] = al["count"]
@@ -283,7 +282,7 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
         empty["uw_alert_bear_prem"] = round(al["bear_prem"], 0)
         empty["uw_alert_bias"] = "BULL" if al["bull_prem"] > al["bear_prem"] else ("BEAR" if al["bear_prem"] > al["bull_prem"] else "MIXED")
 
-    # 1. Full-day cumulative net premium ticks (sums all ticks, not just last tick)
+    # 1. Full-day cumulative net premium ticks
     time.sleep(UW_SLEEP_SEC)
     prem_data = _uw_get(f"/api/stock/{ticker}/net-prem-ticks")
     if prem_data and isinstance(prem_data.get("data"), list) and prem_data["data"]:
@@ -326,7 +325,7 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
         if val is not None:
             empty["uw_iv_rank"] = round(val * 100.0 if 0.0 <= val <= 1.0 else val, 1)
 
-    # 4. Dark Pool prints (recent off-exchange block accumulation)
+    # 4. Dark Pool prints
     time.sleep(UW_SLEEP_SEC)
     dp_data = _uw_get(f"/api/darkpool/{ticker}", params={"limit": 50})
     if dp_data and isinstance(dp_data.get("data"), list) and dp_data["data"]:
