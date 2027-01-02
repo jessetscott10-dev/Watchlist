@@ -6,7 +6,13 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 import pandas as pd
+import requests
 import yfinance as yf
+
+# Unusual Whales API setup (reads from GitHub Actions secret UW_API_KEY)
+UW_API_KEY = os.getenv("UW_API_KEY", "").strip()
+UW_BASE_URL = "https://api.unusualwhales.com"
+UW_SLEEP_SEC = 0.25
 
 TICKERS = [
     # Original watchlist
@@ -146,6 +152,7 @@ OUTCOMES_FILE = "signal_outcomes.csv"
 TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
 
 _flow_cache: dict[tuple[str, str], dict] = {}
+_uw_cache: dict[str, dict] = {}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
 _calendar_cache: dict[str, dict[str, date | None]] = {}
@@ -155,6 +162,60 @@ _daily_df_cache: dict[str, pd.DataFrame] = {}
 _short_interest_cache: dict[str, float | None] = {}
 _spy_ret_20d: float | None = None
 _iv_log_df: pd.DataFrame | None = None
+
+
+def _uw_get(path: str, params: dict | None = None) -> dict | None:
+    if not UW_API_KEY:
+        return None
+    headers = {
+        "Authorization": f"Bearer {UW_API_KEY}",
+        "Accept": "application/json",
+    }
+    try:
+        r = requests.get(f"{UW_BASE_URL}{path}", headers=headers, params=params, timeout=10)
+        if r.status_code == 200:
+            return r.json()
+        print(f"UW API {r.status_code} on {path}")
+    except Exception as e:
+        print(f"UW API error on {path}: {e}")
+    return None
+
+
+def get_uw_flow_snapshot(ticker: str) -> dict:
+    empty = {
+        "uw_call_prem": None,
+        "uw_put_prem": None,
+        "uw_net_prem": None,
+        "uw_call_gex": None,
+        "uw_put_gex": None,
+        "uw_flow_align": "N/A",
+    }
+    if not UW_API_KEY or ticker in NO_OPTIONS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
+        return empty
+    if ticker in _uw_cache:
+        return _uw_cache[ticker]
+
+    time.sleep(UW_SLEEP_SEC)
+    prem_data = _uw_get(f"/api/stock/{ticker}/net-prem-ticks")
+    if prem_data and isinstance(prem_data.get("data"), list) and prem_data["data"]:
+        last = prem_data["data"][-1]
+        c_prem = _safe_float(last.get("net_call_premium"), 0.0) or 0.0
+        p_prem = _safe_float(last.get("net_put_premium"), 0.0) or 0.0
+        net = c_prem - p_prem
+        empty["uw_call_prem"] = round(c_prem, 0)
+        empty["uw_put_prem"] = round(p_prem, 0)
+        empty["uw_net_prem"] = round(net, 0)
+        empty["uw_flow_align"] = "BULL" if net > 0 else ("BEAR" if net < 0 else "NEUTRAL")
+
+    time.sleep(UW_SLEEP_SEC)
+    gex_data = _uw_get(f"/api/stock/{ticker}/greek-exposure")
+    if gex_data and isinstance(gex_data.get("data"), list) and gex_data["data"]:
+        g_last = gex_data["data"][-1]
+        empty["uw_call_gex"] = g_last.get("call_gamma")
+        empty["uw_put_gex"] = g_last.get("put_gamma")
+
+    _uw_cache[ticker] = empty
+    return empty
 
 
 def _norm_cdf(x: float) -> float:
@@ -1144,6 +1205,13 @@ def compute_score(s: dict) -> int:
     if s.get("p2_stale_flag"):
         score -= STALE_P2_PENALTY
 
+    # Unusual Whales net premium confirmation / conflict
+    uw_align = s.get("uw_flow_align", "N/A")
+    if (is_bull and uw_align == "BULL") or ((not is_bull) and uw_align == "BEAR"):
+        score += 5
+    elif (is_bull and uw_align == "BEAR") or ((not is_bull) and uw_align == "BULL"):
+        score -= 5
+
     skew = s.get("iv_skew")
     if skew is not None:
         score += 8 if ((is_bull and skew <= 0) or (not is_bull and skew >= 2.0)) else (4 if ((is_bull and skew <= 3.0) or (not is_bull and skew >= 0)) else 0)
@@ -1292,7 +1360,8 @@ def main() -> None:
     mkt_trend = get_market_trend()
     vix_level, vix_5d_chg_pct = get_vix_context()
     quote_status, market_open = get_quote_status()
-    print(f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status}\n")
+    uw_status = "ON" if UW_API_KEY else "OFF (no UW_API_KEY)"
+    print(f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status} | UW API: {uw_status}\n")
 
     for i, ticker in enumerate(TICKERS):
         if i > 0:
@@ -1321,8 +1390,10 @@ def main() -> None:
 
     for s_base in all_signals:
         df_1d = _daily_df_cache.get(s_base["ticker"])
+        uw_snap = get_uw_flow_snapshot(s_base["ticker"])
         for bucket_name, b_min, b_max, b_target in DTE_BUCKETS:
             s = dict(s_base)
+            s.update(uw_snap)
             s["dte_bucket"] = bucket_name
             if bucket_name == "SHORT_7_14" and SHORT_REQUIRE_ACTIONABLE and not (s["bos_confirmed_flag"] and "(YES)" in s["ma_confirm"]):
                 continue
