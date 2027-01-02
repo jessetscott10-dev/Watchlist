@@ -13,6 +13,7 @@ import yfinance as yf
 UW_API_KEY = os.getenv("UW_API_KEY", "").strip()
 UW_BASE_URL = "https://api.unusualwhales.com"
 UW_SLEEP_SEC = 0.25
+UW_MIN_NET_PREM = 25000.0  # Ignore tiny closing-tick noise when scoring
 
 TICKERS = [
     # Original watchlist
@@ -153,6 +154,8 @@ TF_ORDER = {"30M": 0, "1H": 1, "2H": 2, "4H": 3, "1D": 4, "1W": 5}
 
 _flow_cache: dict[tuple[str, str], dict] = {}
 _uw_cache: dict[str, dict] = {}
+_uw_alerts_by_ticker: dict[str, dict] = {}
+_uw_market_tide: dict = {"uw_mkt_tide_net": None, "uw_mkt_tide_dir": "N/A"}
 _chain_cache: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
 _expiries_cache: dict[str, tuple[str, ...]] = {}
 _calendar_cache: dict[str, dict[str, date | None]] = {}
@@ -162,6 +165,30 @@ _daily_df_cache: dict[str, pd.DataFrame] = {}
 _short_interest_cache: dict[str, float | None] = {}
 _spy_ret_20d: float | None = None
 _iv_log_df: pd.DataFrame | None = None
+
+
+def _safe_float(val, default: float | None = None) -> float | None:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    f = _safe_float(val, None)
+    return int(f) if f is not None else default
+
+
+def _first_num(d: dict, keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        if k in d and d[k] is not None:
+            v = _safe_float(d[k], None)
+            if v is not None:
+                return v
+    return None
 
 
 def _uw_get(path: str, params: dict | None = None) -> dict | None:
@@ -181,38 +208,145 @@ def _uw_get(path: str, params: dict | None = None) -> dict | None:
     return None
 
 
-def get_uw_flow_snapshot(ticker: str) -> dict:
+def fetch_uw_market_context() -> None:
+    """Runs once per scan: Market Tide + Live Flow Alerts grouped by ticker."""
+    global _uw_market_tide, _uw_alerts_by_ticker
+    if not UW_API_KEY:
+        return
+
+    # 1. Market Tide (full-day sum of net call & put premium)
+    tide_data = _uw_get("/api/market/market-tide")
+    if tide_data and isinstance(tide_data.get("data"), list) and tide_data["data"]:
+        c_sum = sum(_safe_float(t.get("net_call_premium"), 0.0) or 0.0 for t in tide_data["data"])
+        p_sum = sum(_safe_float(t.get("net_put_premium"), 0.0) or 0.0 for t in tide_data["data"])
+        net_tide = c_sum - p_sum
+        _uw_market_tide = {
+            "uw_mkt_tide_net": round(net_tide, 0),
+            "uw_mkt_tide_dir": "BULL" if net_tide > 0 else ("BEAR" if net_tide < 0 else "NEUTRAL"),
+        }
+
+    # 2. Live Flow Alerts (sweeps & blocks)
+    time.sleep(UW_SLEEP_SEC)
+    alerts_data = _uw_get("/api/option-trades/flow-alerts", params={"limit": 200})
+    grouped: dict[str, dict] = {}
+    if alerts_data and isinstance(alerts_data.get("data"), list):
+        for a in alerts_data["data"]:
+            tk = str(a.get("ticker", "") or a.get("ticker_symbol", "")).upper().strip()
+            if not tk:
+                continue
+            rec = grouped.setdefault(tk, {"count": 0, "bull_prem": 0.0, "bear_prem": 0.0})
+            rec["count"] += 1
+            prem = _first_num(a, ("total_premium", "premium")) or 0.0
+            sent = str(a.get("sentiment", "") or a.get("direction", "") or "").lower()
+            opt_t = str(a.get("type", "") or a.get("put_call", "") or "").lower()
+            if "bull" in sent or (not sent and "call" in opt_t):
+                rec["bull_prem"] += prem
+            elif "bear" in sent or (not sent and "put" in opt_t):
+                rec["bear_prem"] += prem
+    _uw_alerts_by_ticker = grouped
+
+
+def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
     empty = {
         "uw_call_prem": None,
         "uw_put_prem": None,
         "uw_net_prem": None,
+        "uw_prem_bias_pct": None,
+        "uw_flow_align": "N/A",
         "uw_call_gex": None,
         "uw_put_gex": None,
-        "uw_flow_align": "N/A",
+        "uw_net_gex": None,
+        "uw_charm": None,
+        "uw_vanna": None,
+        "uw_iv_rank": None,
+        "uw_dp_notional": None,
+        "uw_dp_count": 0,
+        "uw_dp_vwap": None,
+        "uw_dp_dist_pct": None,
+        "uw_alert_count": 0,
+        "uw_alert_bull_prem": 0.0,
+        "uw_alert_bear_prem": 0.0,
+        "uw_alert_bias": "NONE",
+        "uw_mkt_tide_net": _uw_market_tide["uw_mkt_tide_net"],
+        "uw_mkt_tide_dir": _uw_market_tide["uw_mkt_tide_dir"],
     }
     if not UW_API_KEY or ticker in NO_OPTIONS_TICKERS or ticker.startswith("^") or ticker.endswith("-USD"):
         return empty
     if ticker in _uw_cache:
         return _uw_cache[ticker]
 
+    # Attach flow alerts cached once per scan
+    if ticker in _uw_alerts_by_ticker:
+        al = _uw_alerts_by_ticker[ticker]
+        empty["uw_alert_count"] = al["count"]
+        empty["uw_alert_bull_prem"] = round(al["bull_prem"], 0)
+        empty["uw_alert_bear_prem"] = round(al["bear_prem"], 0)
+        empty["uw_alert_bias"] = "BULL" if al["bull_prem"] > al["bear_prem"] else ("BEAR" if al["bear_prem"] > al["bull_prem"] else "MIXED")
+
+    # 1. Full-day cumulative net premium ticks (sums all ticks, not just last tick)
     time.sleep(UW_SLEEP_SEC)
     prem_data = _uw_get(f"/api/stock/{ticker}/net-prem-ticks")
     if prem_data and isinstance(prem_data.get("data"), list) and prem_data["data"]:
-        last = prem_data["data"][-1]
-        c_prem = _safe_float(last.get("net_call_premium"), 0.0) or 0.0
-        p_prem = _safe_float(last.get("net_put_premium"), 0.0) or 0.0
+        c_prem = sum(_safe_float(t.get("net_call_premium"), 0.0) or 0.0 for t in prem_data["data"])
+        p_prem = sum(_safe_float(t.get("net_put_premium"), 0.0) or 0.0 for t in prem_data["data"])
         net = c_prem - p_prem
+        gross = abs(c_prem) + abs(p_prem)
         empty["uw_call_prem"] = round(c_prem, 0)
         empty["uw_put_prem"] = round(p_prem, 0)
         empty["uw_net_prem"] = round(net, 0)
+        empty["uw_prem_bias_pct"] = round((net / gross) * 100.0, 1) if gross > 0 else 0.0
         empty["uw_flow_align"] = "BULL" if net > 0 else ("BEAR" if net < 0 else "NEUTRAL")
 
+    # 2. Greek exposure (dealer GEX + charm + vanna)
     time.sleep(UW_SLEEP_SEC)
     gex_data = _uw_get(f"/api/stock/{ticker}/greek-exposure")
     if gex_data and isinstance(gex_data.get("data"), list) and gex_data["data"]:
         g_last = gex_data["data"][-1]
-        empty["uw_call_gex"] = g_last.get("call_gamma")
-        empty["uw_put_gex"] = g_last.get("put_gamma")
+        cg = _first_num(g_last, ("call_gamma",))
+        pg = _first_num(g_last, ("put_gamma",))
+        empty["uw_call_gex"] = round(cg, 2) if cg is not None else None
+        empty["uw_put_gex"] = round(pg, 2) if pg is not None else None
+        if cg is not None and pg is not None:
+            empty["uw_net_gex"] = round(cg + pg, 2)
+        c_ch = _first_num(g_last, ("call_charm",))
+        p_ch = _first_num(g_last, ("put_charm",))
+        if c_ch is not None and p_ch is not None:
+            empty["uw_charm"] = round(c_ch + p_ch, 2)
+        c_vn = _first_num(g_last, ("call_vanna",))
+        p_vn = _first_num(g_last, ("put_vanna",))
+        if c_vn is not None and p_vn is not None:
+            empty["uw_vanna"] = round(c_vn + p_vn, 2)
+
+    # 3. True 1-year IV Rank
+    time.sleep(UW_SLEEP_SEC)
+    ivr_data = _uw_get(f"/api/stock/{ticker}/iv-rank")
+    if ivr_data and isinstance(ivr_data.get("data"), list) and ivr_data["data"]:
+        last_ivr = ivr_data["data"][-1]
+        val = _first_num(last_ivr, ("iv_rank_1y", "iv_rank"))
+        if val is not None:
+            empty["uw_iv_rank"] = round(val * 100.0 if 0.0 <= val <= 1.0 else val, 1)
+
+    # 4. Dark Pool prints (recent off-exchange block accumulation)
+    time.sleep(UW_SLEEP_SEC)
+    dp_data = _uw_get(f"/api/darkpool/{ticker}", params={"limit": 50})
+    if dp_data and isinstance(dp_data.get("data"), list) and dp_data["data"]:
+        tot_notional = 0.0
+        tot_size = 0.0
+        dp_count = 0
+        for p in dp_data["data"]:
+            px = _first_num(p, ("price",)) or 0.0
+            sz = _first_num(p, ("size",)) or 0.0
+            if px > 0 and sz > 0:
+                tot_notional += px * sz
+                tot_size += sz
+                dp_count += 1
+        if dp_count > 0 and tot_size > 0:
+            dp_vwap = tot_notional / tot_size
+            empty["uw_dp_notional"] = round(tot_notional, 0)
+            empty["uw_dp_count"] = dp_count
+            empty["uw_dp_vwap"] = round(dp_vwap, 2)
+            if current_price > 0:
+                empty["uw_dp_dist_pct"] = round(((current_price - dp_vwap) / dp_vwap) * 100.0, 2)
 
     _uw_cache[ticker] = empty
     return empty
@@ -404,21 +538,6 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _safe_float(val, default: float | None = None) -> float | None:
-    if val is None or pd.isna(val):
-        return default
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except Exception:
-        return default
-
-
-def _safe_int(val, default: int = 0) -> int:
-    f = _safe_float(val, None)
-    return int(f) if f is not None else default
-
-
 def _load_iv_log() -> pd.DataFrame:
     global _iv_log_df
     if _iv_log_df is not None:
@@ -460,7 +579,6 @@ def _get_hist_iv_percentile(ticker: str, current_iv_pct: float | None) -> float 
 
 
 def update_outcomes_ledger(filtered_signals: list[dict], now_utc: str) -> None:
-    """Tracks every emitted signal across runs to measure real win/loss vs. pop_approx."""
     cols = [
         "sig_id", "ticker", "signal", "timeframe", "dte_bucket", "first_seen_at",
         "entry_price", "target_1", "stop_loss", "pop_approx", "score_at_entry",
@@ -481,23 +599,11 @@ def update_outcomes_ledger(filtered_signals: list[dict], now_utc: str) -> None:
         if not sid or sid in existing_ids:
             continue
         new_rows.append({
-            "sig_id": sid,
-            "ticker": s["ticker"],
-            "signal": s["signal"],
-            "timeframe": s["timeframe"],
-            "dte_bucket": s["dte_bucket"],
-            "first_seen_at": now_utc,
-            "entry_price": s["current_price"],
-            "target_1": s.get("target_1"),
-            "stop_loss": s.get("stop_loss"),
-            "pop_approx": s.get("pop_approx"),
-            "score_at_entry": s.get("score"),
-            "last_price": s["current_price"],
-            "last_checked_at": now_utc,
-            "current_pct": 0.0,
-            "best_pct_mfe": 0.0,
-            "worst_pct_mae": 0.0,
-            "outcome": "OPEN",
+            "sig_id": sid, "ticker": s["ticker"], "signal": s["signal"], "timeframe": s["timeframe"],
+            "dte_bucket": s["dte_bucket"], "first_seen_at": now_utc, "entry_price": s["current_price"],
+            "target_1": s.get("target_1"), "stop_loss": s.get("stop_loss"), "pop_approx": s.get("pop_approx"),
+            "score_at_entry": s.get("score"), "last_price": s["current_price"], "last_checked_at": now_utc,
+            "current_pct": 0.0, "best_pct_mfe": 0.0, "worst_pct_mae": 0.0, "outcome": "OPEN",
         })
     if new_rows:
         df_out = pd.concat([df_out, pd.DataFrame(new_rows)], ignore_index=True)
@@ -517,8 +623,7 @@ def update_outcomes_ledger(filtered_signals: list[dict], now_utc: str) -> None:
             pct = ((px - entry) / entry) * 100.0 if is_bull else ((entry - px) / entry) * 100.0
             mfe = max(_safe_float(row["best_pct_mfe"], 0.0) or 0.0, pct)
             mae = min(_safe_float(row["worst_pct_mae"], 0.0) or 0.0, pct)
-            t1 = _safe_float(row["target_1"], None)
-            sl = _safe_float(row["stop_loss"], None)
+            t1, sl = _safe_float(row["target_1"], None), _safe_float(row["stop_loss"], None)
             outcome = "OPEN"
             if is_bull:
                 if t1 is not None and px >= t1:
@@ -536,7 +641,6 @@ def update_outcomes_ledger(filtered_signals: list[dict], now_utc: str) -> None:
             df_out.at[idx, "best_pct_mfe"] = round(mfe, 2)
             df_out.at[idx, "worst_pct_mae"] = round(mae, 2)
             df_out.at[idx, "outcome"] = outcome
-
         df_out.to_csv(OUTCOMES_FILE, index=False)
 
 
@@ -985,9 +1089,7 @@ def get_expiry_metrics_and_flow(ticker: str, current_price: float, direction: st
             else:
                 align = "ALIGNED (Bull Flow)" if 0 < pc_vol <= 0.8 else ("AGAINST (Put Flow)" if pc_vol >= 1.2 else "MIXED")
 
-    # Strictly align flow_conflict boolean with AGAINST flow
     flow_conflict = align.startswith("AGAINST")
-
     target_exp = selected_expiry or flow_exp
     dte_use = selected_dte if selected_dte is not None else max(1, (datetime.strptime(target_exp, "%Y-%m-%d").date() - datetime.now(timezone.utc).date()).days)
     s_calls, s_puts = _get_chain(ticker, target_exp)
@@ -1205,12 +1307,23 @@ def compute_score(s: dict) -> int:
     if s.get("p2_stale_flag"):
         score -= STALE_P2_PENALTY
 
-    # Unusual Whales net premium confirmation / conflict
-    uw_align = s.get("uw_flow_align", "N/A")
-    if (is_bull and uw_align == "BULL") or ((not is_bull) and uw_align == "BEAR"):
-        score += 5
-    elif (is_bull and uw_align == "BEAR") or ((not is_bull) and uw_align == "BULL"):
-        score -= 5
+    # Unusual Whales full-day net premium (conviction-gated >= $25k)
+    uw_net = _safe_float(s.get("uw_net_prem"), None)
+    if uw_net is not None and abs(uw_net) >= UW_MIN_NET_PREM:
+        if (is_bull and uw_net > 0) or ((not is_bull) and uw_net < 0):
+            score += 6
+        else:
+            score -= 6
+
+    # Unusual Whales Market Tide
+    tide_dir = s.get("uw_mkt_tide_dir", "N/A")
+    if tide_dir in ("BULL", "BEAR"):
+        score += 4 if ((is_bull and tide_dir == "BULL") or ((not is_bull) and tide_dir == "BEAR")) else -4
+
+    # Unusual Whales Flow Alert bias
+    al_bias = s.get("uw_alert_bias", "NONE")
+    if (is_bull and al_bias == "BULL") or ((not is_bull) and al_bias == "BEAR"):
+        score += 3
 
     skew = s.get("iv_skew")
     if skew is not None:
@@ -1271,7 +1384,6 @@ def compute_score(s: dict) -> int:
         score -= 5
     final = max(0, min(100, score))
 
-    # Hard cap unfillable contracts so they never pollute the Top 10
     if (s.get("oi") is not None and s["oi"] < HARD_CAP_MIN_OI) or (s.get("spread_pct") is not None and s["spread_pct"] > HARD_CAP_MAX_SPREAD_PCT):
         final = min(final, HARD_CAP_MAX_SCORE)
     return final
@@ -1360,7 +1472,8 @@ def main() -> None:
     mkt_trend = get_market_trend()
     vix_level, vix_5d_chg_pct = get_vix_context()
     quote_status, market_open = get_quote_status()
-    uw_status = "ON" if UW_API_KEY else "OFF (no UW_API_KEY)"
+    fetch_uw_market_context()
+    uw_status = f"ON (Tide: {_uw_market_tide['uw_mkt_tide_dir']})" if UW_API_KEY else "OFF (no UW_API_KEY)"
     print(f"Market Trend: {mkt_trend} | VIX: {vix_level} | Quote Status: {quote_status} | UW API: {uw_status}\n")
 
     for i, ticker in enumerate(TICKERS):
@@ -1390,14 +1503,14 @@ def main() -> None:
 
     for s_base in all_signals:
         df_1d = _daily_df_cache.get(s_base["ticker"])
-        uw_snap = get_uw_flow_snapshot(s_base["ticker"])
+        uw_snap = get_uw_flow_snapshot(s_base["ticker"], s_base.get("current_price", 0.0))
         for bucket_name, b_min, b_max, b_target in DTE_BUCKETS:
             s = dict(s_base)
             s.update(uw_snap)
             s["dte_bucket"] = bucket_name
             if bucket_name == "SHORT_7_14" and SHORT_REQUIRE_ACTIONABLE and not (s["bos_confirmed_flag"] and "(YES)" in s["ma_confirm"]):
                 continue
-            opt_res = suggest_option_play(s["ticker"], s["current_price"], s["timeframe"], s["signal"], s["bos_confirm"], s["ma_confirm"], s["confluence_count"], None, bucket_name, b_min, b_max, b_target)
+            opt_res = suggest_option_play(s["ticker"], s["current_price"], s["timeframe"], s["signal"], s["bos_confirm"], s["ma_confirm"], s["confluence_count"], s.get("uw_iv_rank"), bucket_name, b_min, b_max, b_target)
             if opt_res["opt_exp"] is None or opt_res["opt_structure"] == "NONE":
                 continue
             oi_info = opt_res["opt_info"]
@@ -1409,7 +1522,12 @@ def main() -> None:
             if s["iv_pct"] is not None:
                 daily_iv_to_log[s["ticker"]] = s["iv_pct"]
 
+            uw_net = _safe_float(s.get("uw_net_prem"), None)
+            is_bull = "BULLISH" in s["signal"]
+            uw_dual_aligned = bool(uw_net is not None and abs(uw_net) >= UW_MIN_NET_PREM and ((is_bull and uw_net > 0) or ((not is_bull) and uw_net < 0)))
+
             s.update({
+                "uw_dual_aligned": uw_dual_aligned,
                 "options_flow": oi_info["flow_str"], "flow_conflict": oi_info["flow_conflict"], "total_flow_vol": oi_info["total_flow_vol"],
                 "exp_move_dte_pct": oi_info["exp_move_dte_pct"], "exp_move_src": oi_info["exp_move_src"],
                 "pc_vol_ratio": oi_info["pc_vol_ratio"], "call_wall": oi_info["call_wall"], "put_wall": oi_info["put_wall"],
@@ -1441,7 +1559,6 @@ def main() -> None:
             s["sr_check"], s["sr_price"], s["dist_to_sr_pct"] = sr_lbl, nearest_sr, dist_sr
             s.update(compute_trade_levels(s["current_price"], s["p2_price"], s["direction"], df_1d, nearest_sr, oi_info.get("exp_move_dte_pct"), opt_res["dte"], s["iv_pct"]))
 
-            # Risk flags & blockers
             rflags, blockers = [], []
             if earn.get("earn_in_dte"):
                 rflags.append("EARN_IN_DTE"); blockers.append("EARN_IN_DTE")
