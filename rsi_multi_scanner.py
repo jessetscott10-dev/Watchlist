@@ -139,6 +139,14 @@ FETCH_SHORT_INTEREST = True
 REQUEST_SLEEP_SEC = 0.35
 RETRY_SLEEP_SEC = 2.0
 
+# Redundant or currently empty columns dropped from the exported CSV
+DROP_EXPORT_COLS = [
+    "sig_id",
+    "is_best_tf_for_ticker",
+    "iv_pct_rank_hist",
+    "days_to_ex_div",
+]
+
 NO_EARNINGS_TICKERS = {
     "QQQ", "IWM", "SPY", "XLE", "XLF", "TLT", "DIA", "REMX", "GLD", "SLV",
     "USO", "SPCX", "HYG", "JNK", "BTC-USD", "ETH-USD", "SOL-USD", "^VIX", "DX-Y.NYB",
@@ -225,7 +233,7 @@ def fetch_uw_market_context() -> None:
             "uw_mkt_tide_dir": "BULL" if net_tide > 0 else ("BEAR" if net_tide < 0 else "NEUTRAL"),
         }
 
-    # 2. Live Flow Alerts (sweeps & blocks)
+    # 2. Live Flow Alerts (sweeps & blocks; API caps response at 200 records)
     time.sleep(UW_SLEEP_SEC)
     alerts_data = _uw_get("/api/option-trades/flow-alerts", params={"limit": 200})
     grouped: dict[str, dict] = {}
@@ -256,6 +264,7 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
         "uw_call_gex": None,
         "uw_put_gex": None,
         "uw_net_gex": None,
+        "uw_gex_regime": "N/A",
         "uw_charm": None,
         "uw_vanna": None,
         "uw_iv_rank": None,
@@ -296,7 +305,7 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
         empty["uw_prem_bias_pct"] = round((net / gross) * 100.0, 1) if gross > 0 else 0.0
         empty["uw_flow_align"] = "BULL" if net > 0 else ("BEAR" if net < 0 else "NEUTRAL")
 
-    # 2. Greek exposure (dealer GEX + charm + vanna)
+    # 2. Greek exposure (dealer GEX + charm + vanna + regime)
     time.sleep(UW_SLEEP_SEC)
     gex_data = _uw_get(f"/api/stock/{ticker}/greek-exposure")
     if gex_data and isinstance(gex_data.get("data"), list) and gex_data["data"]:
@@ -306,7 +315,9 @@ def get_uw_flow_snapshot(ticker: str, current_price: float = 0.0) -> dict:
         empty["uw_call_gex"] = round(cg, 2) if cg is not None else None
         empty["uw_put_gex"] = round(pg, 2) if pg is not None else None
         if cg is not None and pg is not None:
-            empty["uw_net_gex"] = round(cg + pg, 2)
+            net_gex = round(cg + pg, 2)
+            empty["uw_net_gex"] = net_gex
+            empty["uw_gex_regime"] = "POS_GAMMA" if net_gex > 0 else ("NEG_GAMMA" if net_gex < 0 else "NEUTRAL")
         c_ch = _first_num(g_last, ("call_charm",))
         p_ch = _first_num(g_last, ("put_charm",))
         if c_ch is not None and p_ch is not None:
@@ -1327,10 +1338,20 @@ def compute_score(s: dict) -> int:
     skew = s.get("iv_skew")
     if skew is not None:
         score += 8 if ((is_bull and skew <= 0) or (not is_bull and skew >= 2.0)) else (4 if ((is_bull and skew <= 3.0) or (not is_bull and skew >= 0)) else 0)
-    if "CHEAP" in s.get("iv_rank", ""):
-        score += 6
-    elif "RICH" in s.get("iv_rank", ""):
-        score -= 4
+
+    # True 1-year Unusual Whales IV Rank (guard against 0.0 when hv_30 is missing, e.g., ANT)
+    uw_ivr = _safe_float(s.get("uw_iv_rank"), None)
+    if uw_ivr is not None and not (uw_ivr == 0.0 and s.get("hv_30") is None):
+        if uw_ivr < 30.0:
+            score += 6
+        elif uw_ivr >= 70.0:
+            score -= 4
+    else:
+        if "CHEAP" in s.get("iv_rank", ""):
+            score += 6
+        elif "RICH" in s.get("iv_rank", ""):
+            score -= 4
+
     if "UNUSUAL FLOW!" in s.get("vol_oi_ratio", ""):
         score += 4
     if (is_bull and "Leader" in s.get("rs_vs_spy", "")) or ((not is_bull) and "Weak" in s.get("rs_vs_spy", "")):
@@ -1609,7 +1630,7 @@ def main() -> None:
         if KEEP_BEST_TF_ONLY:
             df_out = df_out[df_out["is_best_tf_for_ticker"] == True].copy()
         update_outcomes_ledger(df_out.to_dict("records"), now_utc)
-        df_out.drop(columns=["sig_id"], errors="ignore").to_csv(OUTPUT_CSV, index=False)
+        df_out.drop(columns=DROP_EXPORT_COLS, errors="ignore").to_csv(OUTPUT_CSV, index=False)
         print(f"Saved {len(df_out)} setups to {OUTPUT_CSV} | Win/loss ledger updated in {OUTCOMES_FILE}")
     else:
         print("No qualifying 7-60 DTE setups found.")
